@@ -1785,7 +1785,11 @@ export function createHandleProtocol(deps) {
         applyAttempt: async (body, selected, extra = {}) => {
           // Only this account's own thinking replays as thinking. Another
           // account's signature, or one with no record, goes out as text.
-          const owned = filterThinkingForAccount(body, selected.accountId, thinkingOwnerStore)
+          // thinking_owner_filter=false passes caller thinking through untouched.
+          const ownerFilterOn = getRouting()?.failover?.thinking_owner_filter !== false
+          const owned = ownerFilterOn
+            ? filterThinkingForAccount(body, selected.accountId, thinkingOwnerStore)
+            : { body, kept: 0, converted: 0, dropped: 0, unknown: 0 }
           body = owned.body
           if (owned.kept || owned.converted || owned.dropped) {
             const { kept, converted, dropped, unknown } = owned
@@ -1965,7 +1969,8 @@ export function createHandleProtocol(deps) {
                   cragPrint: true,
                   // CRAG replays caller thinking unfiltered; signatures this pool never
                   // issued make an "Invalid signature" 400 safe to strip and retry.
-                  foreignThinking: owned.converted + owned.dropped > 0,
+                  // With the owner filter off, thinking is caller-provided as-is.
+                  foreignThinking: ownerFilterOn && owned.converted + owned.dropped > 0,
                   callerCwd: callerEnvironment?.cwd,
                   preparedHop,
                   transportRouting,
@@ -1990,7 +1995,7 @@ export function createHandleProtocol(deps) {
                 entrypoint: entrypointNow,
               })
               // The re-render starts from the raw caller body; re-apply this account's thinking ownership to it.
-              hopBody = filterThinkingForAccount(hopBody, selected.accountId, thinkingOwnerStore).body
+              if (ownerFilterOn) hopBody = filterThinkingForAccount(hopBody, selected.accountId, thinkingOwnerStore).body
               for (const policy of extra.repairs || []) hopBody = repairAnthropicRequest(hopBody, policy)
             }
             hopBody = prepareCliHopBody(hopBody, {
