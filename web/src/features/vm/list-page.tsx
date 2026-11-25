@@ -238,6 +238,7 @@ export function VmListPage() {
   const accounts = usage.data?.accounts
   const canCreate =
     me.data?.role === 'admin' ||
+    me.data?.role === 'manager' ||
     (me.data?.role === 'user' && (me.data.vm_create_quota || 0) > 0)
   const perms = vmPermsFor(me.data?.role)
   const scoped = filterVms(slots, '', 'all', kind)

@@ -45,7 +45,7 @@ import { queryClaudeResetCredits, redeemClaudeResetCredit } from '../oauth/claud
 import { canOfficialUsage, credentialModeOfVm, isSetupTokenMode } from '../oauth/credential-mode.mjs'
 import { getUsageCache } from '../oauth/usage-cache.mjs'
 import { makeError, ErrorType, ErrorCode } from '../core/errors.mjs'
-import { filterVmsForPanel } from './resource-owner.mjs'
+import { filterVmsForPanel, normalizeOwnerId, vmOwnerId } from './resource-owner.mjs'
 import { nodePlatform } from '../cluster/placement.mjs'
 import { computeWeeklySplit, publicWeeklySplit, weeklySplitConfig } from '../pool/weekly-split.mjs'
 import { proxyBlockedReason } from '../vm/proxy-policy.mjs'
@@ -1463,9 +1463,13 @@ export async function buildProbeAll({ cfg, accountQuota, hop = true, force = tru
   return ok({ items, total: items.length })
 }
 
-export function buildUsage({ accountQuota, cfg, requestLog = null }) {
+export function buildUsage({ accountQuota, cfg, requestLog = null, ownerUserId = null }) {
   const snap = accountQuota.snapshot()
-  const listed = listVms(cfg?.paths?.project)
+  const allListed = listVms(cfg?.paths?.project)
+  // 普通管理员 / 租户只看自己名下槽位的账号与消耗，平台聚合值一律不下发。
+  const owner = normalizeOwnerId(ownerUserId)
+  const listed = owner ? allListed.filter((vm) => vmOwnerId(vm) === owner) : allListed
+  const ownedVmIds = new Set(listed.map((vm) => String(vm.id)))
   const billing = (() => {
     try {
       return panelBillingStats(requestLog, accountQuota, listed, snap)
@@ -1475,7 +1479,12 @@ export function buildUsage({ accountQuota, cfg, requestLog = null }) {
   })()
   const costByKey = indexBillingAccounts(billing)
   const listedById = new Map(listed.map((vm) => [vm.id, vm]))
-  const accounts = liveAccounts(snap.accounts, listed).map((a) => {
+  const listedAccounts = liveAccounts(snap.accounts, listed)
+  // 没有 vm_id 的账号无法判断归属，owner 视角下一律不展示。
+  const visibleAccounts = owner
+    ? listedAccounts.filter((a) => a.vm_id && ownedVmIds.has(String(a.vm_id)))
+    : listedAccounts
+  const accounts = visibleAccounts.map((a) => {
     const cost = lookupBilling(costByKey, a)
     const vm = a.vm_id ? getVm(cfg?.paths?.project, a.vm_id) : null
     const quota = quotaFromAccount(a, accountQuota?.config)
@@ -1537,9 +1546,13 @@ export function buildUsage({ accountQuota, cfg, requestLog = null }) {
         ),
     }
   })
+  const billingMeta = attachBillingMeta(billing, snap.accounts || [])
+  const scopedBilling = owner ? scopeBillingToVms(billingMeta, ownedVmIds) : billingMeta
+  // owner 视角只用自己账号的汇总，避免把平台级 today/total 带出去。
+  const aggBilling = owner ? scopedBilling : billing
   return ok({
     safety_ratio: snap.safety_ratio,
-    billing: attachBillingMeta(billing, snap.accounts || []),
+    billing: scopedBilling,
     accounts,
     totals: {
       requests: accounts.reduce((s, a) => s + (a.requests || 0), 0),
@@ -1548,14 +1561,14 @@ export function buildUsage({ accountQuota, cfg, requestLog = null }) {
       cache_read_tokens: accounts.reduce((s, a) => s + (a.cache_read_tokens || 0), 0),
       cache_creation_tokens: accounts.reduce((s, a) => s + (a.cache_creation_tokens || 0), 0),
       ...cacheHitStats(
-        billing?.total || {
+        aggBilling?.total || {
           input_tokens: accounts.reduce((s, a) => s + (a.tokens_in || 0), 0),
           cache_read_tokens: accounts.reduce((s, a) => s + (a.cache_read_tokens || 0), 0),
           cache_creation_tokens: accounts.reduce((s, a) => s + (a.cache_creation_tokens || 0), 0),
         },
       ),
-      today_cost: billing?.today?.total_cost || 0,
-      total_cost: billing?.total?.total_cost || 0,
+      today_cost: aggBilling?.today?.total_cost || 0,
+      total_cost: aggBilling?.total?.total_cost || 0,
       peak_5h: Math.max(0, ...accounts.map((a) => a.utilization_5h), 0),
       peak_7d: Math.max(0, ...accounts.map((a) => a.utilization_7d), 0),
       near_limit: accounts.filter((a) => a.near_limit).length,
@@ -2538,6 +2551,46 @@ function attachBillingMeta(billing, accounts = []) {
     window_5h: billing.window_5h,
     total: billing.total,
     accounts: labeled,
+  }
+}
+
+const BILLING_BUCKET_FIELDS = [
+  'requests',
+  'input_tokens',
+  'output_tokens',
+  'cache_read_tokens',
+  'cache_creation_tokens',
+  'input_cost',
+  'output_cost',
+  'cache_read_cost',
+  'cache_creation_cost',
+  'total_cost',
+  'unpriced',
+]
+
+function sumBillingBuckets(rows, key) {
+  const out = Object.fromEntries(BILLING_BUCKET_FIELDS.map((field) => [field, 0]))
+  for (const row of rows) {
+    const bucket = row?.[key]
+    if (!bucket || typeof bucket !== 'object') continue
+    for (const field of BILLING_BUCKET_FIELDS) out[field] += Number(bucket[field] || 0)
+  }
+  return out
+}
+
+/** owner 视角的 billing：只保留自己槽位的行，并按这些行重算 today / 5h / total。 */
+function scopeBillingToVms(meta, vmIds) {
+  if (!meta) return null
+  const rows = (meta.accounts || []).filter((row) => row.vm_id && vmIds.has(String(row.vm_id)))
+  const today = sumBillingBuckets(rows, 'today')
+  const window5h = sumBillingBuckets(rows, 'window_5h')
+  const total = sumBillingBuckets(rows, 'total')
+  return {
+    ...meta,
+    accounts: rows,
+    today: { ...today, ...cacheHitStats(today) },
+    window_5h: { ...window5h, ...cacheHitStats(window5h) },
+    total: { ...total, ...cacheHitStats(total) },
   }
 }
 

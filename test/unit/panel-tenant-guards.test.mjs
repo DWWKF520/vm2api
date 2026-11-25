@@ -107,6 +107,48 @@ test('admin import still reaches any slot', async (t) => {
   assert.equal(readCodexAccounts(root, 'vm-other')[0].access_token, 'admin-at')
 })
 
+const MANAGER = { panelUser: 'mgr', panelRole: 'manager', panelUserId: 'u-1' }
+
+test('manager imports into its own slot only', async (t) => {
+  const root = makeProject(t)
+  codexVm(root, 'vm-mine', 'u-1')
+  codexVm(root, 'vm-other', 'u-2')
+  const body = (vm_id) => ({ vm_id, mode: 'access_token', raw: 'manager-at' })
+
+  const foreign = await makeHandler(root, MANAGER, body('vm-other')).call('POST', '/api/panel/vms/import')
+  assert.equal(foreign.status, 404)
+  const missing = await makeHandler(root, MANAGER, body('vm-nope')).call('POST', '/api/panel/vms/import')
+  assert.equal(missing.status, 404)
+  const own = await makeHandler(root, MANAGER, body('vm-mine')).call('POST', '/api/panel/vms/import')
+  assert.equal(own.status, 200, JSON.stringify(own.body))
+  assert.equal(readCodexAccounts(root, 'vm-mine')[0].access_token, 'manager-at')
+  assert.equal(readCodexAccounts(root, 'vm-other')[0].access_token, 'old-vm-other')
+})
+
+test('manager deletes its own slot but not a foreign one', async (t) => {
+  const root = makeProject(t)
+  writeVm(root, {
+    id: 'vm-mine',
+    platform: 'anthropic',
+    family: 'claude',
+    owner_user_id: 'u-1',
+    origin: 'admin_assigned',
+  })
+  writeVm(root, {
+    id: 'vm-other',
+    platform: 'anthropic',
+    family: 'claude',
+    owner_user_id: 'u-2',
+    origin: 'admin_assigned',
+  })
+  const foreign = await makeHandler(root, MANAGER, {}).call('DELETE', '/api/panel/vms/vm-other')
+  assert.equal(foreign.status, 404)
+  assert.ok(fs.existsSync(path.join(root, 'vms', 'vm-other.json')))
+  const own = await makeHandler(root, MANAGER, {}).call('DELETE', '/api/panel/vms/vm-mine')
+  assert.equal(own.status, 200, JSON.stringify(own.body))
+  assert.equal(fs.existsSync(path.join(root, 'vms', 'vm-mine.json')), false)
+})
+
 test('tenant proxy import cannot bind a slot it does not own', async (t) => {
   const root = makeProject(t)
   claudeVm(root, 'vm-other', 'u-2')

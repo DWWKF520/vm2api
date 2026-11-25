@@ -41,7 +41,11 @@ export function StatisticsPage() {
       description={VIEW_DESCRIPTIONS.statistics}
     >
       <QueryGate loading={me.isLoading} error={me.error}>
-        <StatisticsDashboard isUser={me.data?.role === 'user'} />
+        <StatisticsDashboard
+          isUser={
+            me.data?.role === 'user' || me.data?.role === 'manager'
+          }
+        />
       </QueryGate>
     </PageHeader>
   )

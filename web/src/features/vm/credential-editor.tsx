@@ -41,7 +41,7 @@ function downloadJson(name: string, text: string) {
 export function CredentialEditorButton({ vmId }: { vmId: string }) {
   const me = useQuery(meQueryOptions())
   const [open, setOpen] = useState(false)
-  if (me.data?.role !== 'admin') return null
+  if (me.data?.role !== 'admin' && me.data?.role !== 'manager') return null
   return (
     <>
       <Button size='sm' variant='outline' onClick={() => setOpen(true)}>

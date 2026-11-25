@@ -11,7 +11,7 @@ import { UsersRepo } from '../db/repos/users-repo.mjs'
 import { clampVmCreateQuota } from './resource-owner.mjs'
 import { reclaimAssignedVms } from '../vm/vm-registry.mjs'
 
-export const PANEL_ROLES = ['admin', 'super', 'user']
+export const PANEL_ROLES = ['admin', 'super', 'manager', 'user']
 
 const SCRYPT_N = 16384
 const SCRYPT_R = 8
@@ -34,8 +34,10 @@ export function normalizeRole(role) {
   const r = String(role || '')
     .trim()
     .toLowerCase()
-  if (r === 'viewer' || r === 'readonly' || r === '普通') return 'user'
-  if (r === '管理员') return 'admin'
+  if (r === 'viewer' || r === 'readonly' || r === '普通' || r === '用户') return 'user'
+  if (r === '管理员' || r === '超级管理员') return 'admin'
+  if (r === '普通管理员' || r === '运维管理员') return 'manager'
+  if (r === '运维') return 'super'
   return r
 }
 
@@ -108,7 +110,7 @@ function assertConcurrency(value) {
 function assertRole(role) {
   const r = normalizeRole(role)
   if (!isPanelRole(r)) {
-    const err = new Error('角色必须是 admin / super / user')
+    const err = new Error('角色必须是 admin / super / manager / user')
     err.code = 'invalid_role'
     throw err
   }

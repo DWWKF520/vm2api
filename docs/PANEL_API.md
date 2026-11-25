@@ -13,12 +13,15 @@
 | 角色 | 页面 | 能力 |
 |------|------|------|
 | `user` | 虚拟机 / 代理池 / 密钥 / 计费 / 日志 | 只管自己的 VM、代理、key；自建配额 `vm_create_quota` 0–100；不能调度平台池 |
+| `manager`（普通管理员） | 虚拟机 / 导入 / 密钥 / 计费 / 日志 / 统计 / 订阅 | 只看管 `owner_user_id` 为自己的号；可用上线/导入/凭证/开关机/调度/删除自己的号；建号不受 `vm_create_quota` 限制，且忽略请求里的 `owner_user_id`；不开放总览、用户、集群、内核、迁移、归属变更、全局限流等 |
 | `super` | 总览 / 集群 / 用量 / 日志 + 虚拟机 | 读 VM + 拨调度 / 清冷却；集群只读节点列表 |
-| `admin` | 全部 | `*`。可管理用户 VM，但 admin/master **未 pin** 的 `/v1` 只打未分配平台池 |
+| `admin`（超级管理员） | 全部 | `*`。可管理用户 VM，但 admin/master **未 pin** 的 `/v1` 只打未分配平台池 |
 
 环境变量 `VM2API_ADMIN_USER` / `VM2API_ADMIN_PASSWORD` 只在库里还没有同名用户时灌进第一个 admin；之后以 SQLite `users` 为准，面板「用户」页可增删改、改密码。密码 scrypt。不能删/停用最后一个 admin。
 
-`vms/*.json` 的 `owner_user_id` / `origin`（`platform` \| `admin_assigned` \| `user_created`）是属主 SSOT。`PATCH /vms/:id/owner` 仅 admin。自建 VM 不能收回进平台池。
+`vms/*.json` 的 `owner_user_id` / `origin`（`platform` \| `admin_assigned` \| `user_created`）是属主 SSOT。`PATCH /vms/:id/owner` 仅 admin（超级管理员）。自建 VM 不能收回进平台池。
+
+普通管理员（`manager`）创建或导入的号固定 `owner_user_id = 自己`、`origin = admin_assigned`，请求体里的 `owner_user_id` 会被忽略；它只能访问/删除/导入自己的号，访问他号返回 404。删除普通管理员账号时，这些号按 `admin_assigned` 规则收回平台池。普通管理员的用量/日志/统计/计费按 `owner_user_id` 收窄；“消耗额度”取号详情里的额度窗口与自己的 key/槽产生的请求，租户 key 调用其号产生的消耗不计入普通管理员视图。`GET /api/panel/usage` 对普通管理员只返回自己名下槽位的账号额度与消耗（`accounts` 与 `billing.accounts/today/total` 均按自己的槽位重算），平台级汇总不下发；无 `vm_id` 的账号不展示。
 
 ## 两步验证
 
@@ -58,14 +61,14 @@
 
 步骤按角色裁剪（顺序固定），完成态复用现有列表的属主裁剪（`/vms`、`/proxies`、`/api-keys`、`/request-logs/stats`）：
 
-| id | admin | user | super | 完成条件 |
-|---|---|---|---|---|
-| `admin_password` | ✓ | | | 环境密码不是默认 `123456`，或 env 管理员已在 `users` 表 |
-| `egress` | ✓ | ✓ | | 可见代理 ≥ 1（`px-local` 计入） |
-| `slot_account` | ✓ | ✓ | | 可见槽 `has_token` ≥ 1 |
-| `schedulable` | ✓ | ✓ | ✓ | 可见槽 `has_token && schedulable` ≥ 1 |
-| `api_key` | ✓ | ✓ | | 可见未删且 `status=active` 的协议密钥 ≥ 1 |
-| `first_request` | ✓ | ✓ | ✓ | 可见 usage_logs 中 ≥ 1 条 2xx |
+| id | admin | manager | user | super | 完成条件 |
+|---|---|---|---|---|---|
+| `admin_password` | ✓ | | | | 环境密码不是默认 `123456`，或 env 管理员已在 `users` 表 |
+| `egress` | ✓ | ✓ | ✓ | | 可见代理 ≥ 1（`px-local` 计入） |
+| `slot_account` | ✓ | ✓ | ✓ | | 可见槽 `has_token` ≥ 1 |
+| `schedulable` | ✓ | ✓ | ✓ | ✓ | 可见槽 `has_token && schedulable` ≥ 1 |
+| `api_key` | ✓ | ✓ | ✓ | | 可见未删且 `status=active` 的协议密钥 ≥ 1 |
+| `first_request` | ✓ | ✓ | ✓ | ✓ | 可见 usage_logs 中 ≥ 1 条 2xx |
 
 
 ## 用户
@@ -77,7 +80,7 @@
 | PATCH | `/users/:id` | 改角色/密码/启用/配额/并发；改密会撤销该用户其它会话 |
 | DELETE | `/users/:id` | 软删除用户并撤销会话；将其 `admin_assigned` VM 收回平台池，保留调度开关与额度冷却；`user_created` VM 保持原归属，不自动转入平台池 |
 | PATCH | `/vms/:id/owner` | admin：`{ user_id }` 分配，`{ user_id: null }` 收回（仅 `admin_assigned`） |
-| GET | `/billing` | 用户计费汇总。`from`/`until`/`group_by=vm|key`。user 隐式只看自己；admin 可 `user_id=` |
+| GET | `/billing` | 用户计费汇总。`from`/`until`/`group_by=vm|key`。user / manager 隐式只看自己；admin 可 `user_id=` |
 
 启动时会修复旧版本遗留的已删除用户 VM 归属：仅收回 `admin_assigned`（旧记录未写 `origin` 时按已有归属规则推断），不收回租户自建 VM、停用用户或无用户记录的 VM。修改经 `vms/*.json` 写入并同步到 SQLite，不重启槽位。
 

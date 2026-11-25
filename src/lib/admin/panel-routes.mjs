@@ -123,7 +123,7 @@ import {
 import { publicEndpointView, fetchUpstreamModels, API_ENDPOINT_PRESETS } from './api-endpoints.mjs'
 import { runAnthropicConsole, resolveConsoleProxyUrl, savedEndpointKey } from './anthropic-console.mjs'
 import { publicUserView } from './panel-users.mjs'
-import { authorizePanelRoute, mePayload, panelIdentity } from './panel-acl.mjs'
+import { authorizePanelRoute, isOwnerScopedRole, mePayload, panelIdentity } from './panel-acl.mjs'
 import { INTEGRATION_DELEGATED, handleIntegrationAdminRoute } from './integration-routes.mjs'
 import { IntegrationTokenStore } from './integration-tokens.mjs'
 import { createGeminiPanelHandler, isGeminiPanelPath } from '../gemini/routes.mjs'
@@ -145,6 +145,7 @@ import {
   filterVmsForPanel,
   normalizeOwnerId,
   ownerScopeFromApiKey,
+  proxyOwnerId,
   vmOwnerId,
 } from './resource-owner.mjs'
 import { servePoolSeatStream } from './pool-seat-stream.mjs'
@@ -388,9 +389,9 @@ import {
   normalizeRange,
 } from '../db/repos/statistics-repo.mjs'
 
-/** Tenants always see their own rows; other roles may narrow by `user_id`. */
+/** Owner-scoped roles (user / manager) always see their own rows; other roles may narrow by `user_id`. */
 function logsOwner(req, u) {
-  return panelIdentity(req).role === 'user' ? req.panelUserId : u.searchParams.get('user_id') || null
+  return isOwnerScopedRole(panelIdentity(req).role) ? req.panelUserId : u.searchParams.get('user_id') || null
 }
 
 const LOCAL_PROXY_MISMATCH_MESSAGE = '本地代理只能绑定到它所在 VPS 上的槽位'
@@ -408,18 +409,20 @@ function clusterNodesOf(ctx) {
 
 function collectOnboardingFacts(req, ctx) {
   const ident = panelIdentity(req)
-  const ownerUserId = ident.role === 'user' ? req.panelUserId : null
+  const scoped = isOwnerScopedRole(ident.role)
+  const ownerUserId = scoped ? req.panelUserId : null
   const vms = listVms(ctx.cfg.paths.project, ctx.routingConfig)
   const snap = ctx.proxyPool.panelSnapshot({
     role: ident.role,
-    ownerUserId: ident.role === 'user' ? req.panelUserId : undefined,
+    ownerUserId: scoped ? req.panelUserId : undefined,
     vms,
     nodes: clusterNodesOf(ctx),
   })
   const visible = filterVmsForPanel(vms, { role: ident.role, userId: ownerUserId })
   const keys = ctx.apiKeyStore.snapshot().keys || []
-  const mine =
-    ident.role === 'user' ? keys.filter((k) => normalizeOwnerId(k.user_id) === normalizeOwnerId(req.panelUserId)) : keys
+  const mine = scoped
+    ? keys.filter((k) => normalizeOwnerId(k.user_id) === normalizeOwnerId(req.panelUserId))
+    : keys
   const admin = getPanelAdmin()
   return {
     envPassword: admin.password,
@@ -453,7 +456,7 @@ function usageLogFilters(req, u) {
     const v = u.searchParams.get(k)
     return v == null || v === '' ? null : v
   }
-  const isUser = panelIdentity(req).role === 'user'
+  const isUser = isOwnerScopedRole(panelIdentity(req).role)
   return {
     limit: get('limit'),
     cursor_created_at: get('cursor_created_at'),
@@ -488,7 +491,7 @@ function usageLogFilters(req, u) {
  * VMs. Grouping by user would name other tenants.
  */
 function statsParams(req, u, dimensionKey) {
-  const isUser = panelIdentity(req).role === 'user'
+  const isUser = isOwnerScopedRole(panelIdentity(req).role)
   const rawRange = u.searchParams.get('range')
   const rawDim = u.searchParams.get(dimensionKey)
   const range = rawRange ? normalizeRange(rawRange) : 'today'
@@ -1058,13 +1061,13 @@ export function createPanelHandler(ctx) {
     }
     const ident = panelIdentity(req)
     let vmIds = body?.vm_ids
-    if (body?.scope === 'all' && ident.role === 'user') {
+    if (body?.scope === 'all' && isOwnerScopedRole(ident.role)) {
       const ownerId = normalizeOwnerId(req.panelUserId)
       vmIds = listVms(cfg.paths.project)
         .filter((vm) => vmOwnerId(vm) === ownerId)
         .map((vm) => vm.id)
       body = { ...body, scope: 'ids', vm_ids: vmIds }
-    } else if (body?.scope === 'ids' && ident.role === 'user') {
+    } else if (body?.scope === 'ids' && isOwnerScopedRole(ident.role)) {
       const ownerId = normalizeOwnerId(req.panelUserId)
       vmIds = (Array.isArray(body.vm_ids) ? body.vm_ids : [])
         .map((id) => String(id || '').trim())
@@ -2991,8 +2994,7 @@ export function createPanelHandler(ctx) {
               error_class: u.searchParams.get('error_class') || null,
               exclude_error_class: u.searchParams.get('exclude_error_class') || null,
               include_muted: u.searchParams.get('include_muted') === '1',
-              owner_user_id:
-                panelIdentity(req).role === 'user' ? req.panelUserId : u.searchParams.get('user_id') || null,
+              owner_user_id: logsOwner(req, u),
             }),
           })
         }
@@ -3011,7 +3013,7 @@ export function createPanelHandler(ctx) {
           since: u.searchParams.get('since') || null,
           until: u.searchParams.get('until') || null,
           q: u.searchParams.get('q') || null,
-          owner_user_id: panelIdentity(req).role === 'user' ? req.panelUserId : u.searchParams.get('user_id') || null,
+          owner_user_id: logsOwner(req, u),
         }
         const { items, total } = requestLog.queryNormal(filters)
         return json(res, 200, {
@@ -3069,7 +3071,7 @@ export function createPanelHandler(ctx) {
         const bucket = (u.searchParams.get('bucket') || 'day').toLowerCase() === 'hour' ? 'hour' : 'day'
         const since = u.searchParams.get('since') || new Date(Date.now() - 7 * 86400_000).toISOString()
         const until = u.searchParams.get('until') || null
-        const tenant = panelIdentity(req).role === 'user'
+        const tenant = isOwnerScopedRole(panelIdentity(req).role)
         const owner_user_id = tenant ? req.panelUserId : u.searchParams.get('user_id') || null
         let totals
         let buckets
@@ -3107,7 +3109,7 @@ export function createPanelHandler(ctx) {
       }
       if (req.method === 'GET' && /^\/api\/panel\/request-logs\/[^/]+\/attempts$/.test(p)) {
         const requestId = p.split('/')[4]
-        const owner_user_id = panelIdentity(req).role === 'user' ? req.panelUserId : null
+        const owner_user_id = isOwnerScopedRole(panelIdentity(req).role) ? req.panelUserId : null
         if (owner_user_id && !requestLog.getDebug(requestId, { owner_user_id })) {
           return json(res, 404, { ok: false, error: { message: 'debug log not found' } })
         }
@@ -3125,7 +3127,7 @@ export function createPanelHandler(ctx) {
       }
       if (req.method === 'GET' && /^\/api\/panel\/request-logs\/[^/]+$/.test(p)) {
         const id = p.split('/').pop()
-        const owner_user_id = panelIdentity(req).role === 'user' ? req.panelUserId : null
+        const owner_user_id = isOwnerScopedRole(panelIdentity(req).role) ? req.panelUserId : null
         const rec = requestLog.getDebug(id, { owner_user_id })
         if (!rec) return json(res, 404, { ok: false, error: { message: 'debug log not found' } })
         return json(res, 200, { ok: true, item: rec })
@@ -3137,7 +3139,7 @@ export function createPanelHandler(ctx) {
       const usageLogsView = () => new UsageLogsView(getDb(), { mutedErrorClasses: requestLog?.mutedErrorClasses })
       const readView = async (method, ...args) =>
         (await readUsage('view', method, args)) ?? usageLogsView()[method](...args)
-      const tenantId = () => (panelIdentity(req).role === 'user' ? req.panelUserId : null)
+      const tenantId = () => (isOwnerScopedRole(panelIdentity(req).role) ? req.panelUserId : null)
       if (req.method === 'GET' && p === '/api/panel/usage-logs') {
         const u = new URL(req.url, 'http://x')
         return json(res, 200, panel.ok(await readView('listBatch', usageLogFilters(req, u))))
@@ -3213,7 +3215,9 @@ export function createPanelHandler(ctx) {
       if (req.method === 'GET' && p === '/api/panel/billing') {
         const u = new URL(req.url, 'http://x')
         const ident = panelIdentity(req)
-        const ownerUserId = ident.role === 'user' ? req.panelUserId : u.searchParams.get('user_id') || null
+        const ownerUserId = isOwnerScopedRole(ident.role)
+          ? req.panelUserId
+          : u.searchParams.get('user_id') || null
         const groupBy = u.searchParams.get('group_by') === 'key' ? 'key' : 'vm'
         const since = u.searchParams.get('from') || u.searchParams.get('since') || null
         const until = u.searchParams.get('until') || null
@@ -3338,7 +3342,7 @@ export function createPanelHandler(ctx) {
           proxyPool,
           requestLog,
           role: ident.role,
-          ownerUserId: ident.role === 'user' ? req.panelUserId : null,
+          ownerUserId: isOwnerScopedRole(ident.role) ? req.panelUserId : null,
           clusterNodes: clusterNodesOf(ctx),
         })
         if (filterOwner && built?.data) {
@@ -3354,7 +3358,7 @@ export function createPanelHandler(ctx) {
       // GET /api/panel/pool/stream — live seat / queue snapshots (SSE over fetch).
       if (req.method === 'GET' && p === '/api/panel/pool/stream') {
         const ident = panelIdentity(req)
-        const ownerUserId = ident.role === 'user' ? req.panelUserId : null
+        const ownerUserId = isOwnerScopedRole(ident.role) ? req.panelUserId : null
         return servePoolSeatStream({
           req,
           res,
@@ -3362,7 +3366,7 @@ export function createPanelHandler(ctx) {
           proxyPool,
           writeSSEHeaders: ctx.writeSSEHeaders,
           visibleVmIds:
-            ident.role === 'user'
+            isOwnerScopedRole(ident.role)
               ? () =>
                 new Set(
                   filterVmsForPanel(listVms(cfg.paths.project, ctx.routingConfig), {
@@ -5911,7 +5915,7 @@ export function createPanelHandler(ctx) {
         }
         if (pickedProxyId) {
           const row = proxyPool.snapshot().proxies.find((proxy) => proxy.id === pickedProxyId)
-          const owner = ident.role === 'user' ? normalizeOwnerId(req.panelUserId) : null
+          const owner = isOwnerScopedRole(ident.role) ? normalizeOwnerId(req.panelUserId) : null
           if (!row || !canBindProxyToVm(row, { owner_user_id: owner }, { role: ident.role })) {
             return json(res, 404, {
               ok: false,
@@ -6026,6 +6030,10 @@ export function createPanelHandler(ctx) {
         if (ident.role === 'user') {
           vm.owner_user_id = normalizeOwnerId(req.panelUserId)
           vm.origin = VM_ORIGIN.userCreated
+        } else if (ident.role === 'manager') {
+          // 普通管理员建的号固定归自己，忽略 body.owner_user_id。
+          vm.owner_user_id = normalizeOwnerId(req.panelUserId)
+          vm.origin = VM_ORIGIN.adminAssigned
         } else {
           const explicitOwner = normalizeOwnerId(body.owner_user_id)
           vm.owner_user_id = explicitOwner
@@ -6982,7 +6990,18 @@ export function createPanelHandler(ctx) {
       }
       // GET /api/panel/usage
       if (req.method === 'GET' && p === '/api/panel/usage') {
-        return json(res, 200, panel.buildUsage({ accountQuota, cfg, requestLog }))
+        const usageIdent = panelIdentity(req)
+        return json(
+          res,
+          200,
+          panel.buildUsage({
+            accountQuota,
+            cfg,
+            requestLog,
+            // 普通管理员 / 租户只看自己名下槽位的账号额度与消耗。
+            ownerUserId: isOwnerScopedRole(usageIdent.role) ? req.panelUserId : null,
+          }),
+        )
       }
       // GET /api/panel/models
       if (req.method === 'GET' && p === '/api/panel/models') {
@@ -7577,7 +7596,7 @@ export function createPanelHandler(ctx) {
         const ident = panelIdentity(req)
         const snap = proxyPool.panelSnapshot({
           role: ident.role,
-          ownerUserId: ident.role === 'user' ? req.panelUserId : undefined,
+          ownerUserId: isOwnerScopedRole(ident.role) ? req.panelUserId : undefined,
           vms: listVms(cfg.paths.project, ctx.routingConfig),
           nodes: clusterNodesOf(ctx),
         })
@@ -7620,7 +7639,9 @@ export function createPanelHandler(ctx) {
           port: body.port,
           username: body.username ?? body.user,
           password: body.password ?? body.pass,
-          ownerUserId: ident.role === 'user' ? req.panelUserId : normalizeOwnerId(body.owner_user_id),
+          ownerUserId: isOwnerScopedRole(ident.role)
+            ? req.panelUserId
+            : normalizeOwnerId(body.owner_user_id),
         })
         let bound = null
         let worker = null
@@ -7880,6 +7901,16 @@ export function createPanelHandler(ctx) {
             ok: false,
             error: { type: 'invalid_request_error', code: 'missing_field', message: 'vm_id required', param: 'vm_id' },
           })
+        const bindIdent = panelIdentity(req)
+        if (isOwnerScopedRole(bindIdent.role)) {
+          const row = proxyPool.snapshot().proxies.find((proxy) => proxy.id === id)
+          if (!row || proxyOwnerId(row) !== normalizeOwnerId(req.panelUserId)) {
+            return json(res, 404, { ok: false, error: { message: 'proxy not found' } })
+          }
+          if (userMissesVmId(req, cfg.paths.project, vmId)) {
+            return json(res, 404, { ok: false, error: { message: 'vm not found' } })
+          }
+        }
         const result = proxyPool.bind(id, vmId)
         if (!result.ok) {
           const message =
@@ -7917,6 +7948,16 @@ export function createPanelHandler(ctx) {
         const id = p.split('/')[4]
         const body = await readBody(req, 64 * 1024)
         const vmId = String(body.vm_id || '').trim()
+        const unbindIdent = panelIdentity(req)
+        if (isOwnerScopedRole(unbindIdent.role)) {
+          const row = proxyPool.snapshot().proxies.find((proxy) => proxy.id === id)
+          if (!row || proxyOwnerId(row) !== normalizeOwnerId(req.panelUserId)) {
+            return json(res, 404, { ok: false, error: { message: 'proxy not found' } })
+          }
+          if (!vmId || userMissesVmId(req, cfg.paths.project, vmId)) {
+            return json(res, 404, { ok: false, error: { message: 'vm not found' } })
+          }
+        }
         const snap = proxyPool.snapshot().proxies.find((proxy) => proxy.id === id)
         const targets = vmId
           ? [vmId]

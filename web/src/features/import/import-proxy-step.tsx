@@ -28,6 +28,7 @@ import {
   sortedProxiesByAvailability,
 } from '@/features/proxies/proxy-sort'
 import { proxiesQueryOptions } from '@/features/proxies/queries'
+import { vmsListQueryOptions } from '@/features/vm/queries'
 import { useLocalProxyLabelOpts } from '@/features/proxies/use-vps-ip'
 
 type ImportResp = {
@@ -115,6 +116,7 @@ export function ImportProxyStep({
     Promise.all([
       qc.invalidateQueries({ queryKey: proxiesQueryOptions().queryKey }),
       qc.invalidateQueries({ queryKey: dashboardQueryOptions().queryKey }),
+      qc.invalidateQueries({ queryKey: vmsListQueryOptions().queryKey }),
     ])
 
   const bindOne = useMutation({

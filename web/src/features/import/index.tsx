@@ -8,14 +8,21 @@ import { SectionSkeleton } from '@/components/page-skeletons'
 import { QueryGate } from '@/components/query-gate'
 import { meQueryOptions } from '@/features/auth/queries'
 import { dashboardQueryOptions } from '@/features/overview/queries'
+import { vmsListQueryOptions } from '@/features/vm/queries'
 import { GeminiEnvironments } from './gemini-environments'
 import { OnboardFlow } from './onboard-flow'
 import { VmPackageImportCard } from './vm-package-card'
 
 export function ImportPage() {
-  const dash = useQuery(dashboardQueryOptions())
   const me = useQuery(meQueryOptions())
   const isAdmin = me.data?.role === 'admin'
+  // 普通管理员没有 overview 权限，改用按 owner 裁剪的 /vms 列表做加载门禁。
+  const dash = useQuery({ ...dashboardQueryOptions(), enabled: isAdmin })
+  const list = useQuery({
+    ...vmsListQueryOptions(),
+    enabled: !!me.data && !isAdmin,
+  })
+  const gate = isAdmin ? dash : list
   const requested = useSearch({
     from: '/_authenticated/import',
     select: (search) => search.tab,
@@ -45,8 +52,8 @@ export function ImportPage() {
         </TabsList>
         <TabsContent value='onboard'>
           <QueryGate
-            loading={dash.isLoading}
-            error={dash.error}
+            loading={!me.data || gate.isLoading}
+            error={me.error || gate.error}
             skeleton={
               <SectionSkeleton
                 titleWidth='w-28'

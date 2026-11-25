@@ -6,6 +6,7 @@ import { Button } from '@/components/ui/button'
 import { Progress } from '@/components/ui/progress'
 import { Textarea } from '@/components/ui/textarea'
 import { dashboardQueryOptions } from '@/features/overview/queries'
+import { vmsListQueryOptions } from '@/features/vm/queries'
 import { readPackageFacts } from '@/features/vm/vm-package-view'
 
 type ImportResult = {
@@ -75,6 +76,7 @@ export function VmPackageImportCard() {
           : `已创建 ${id || '虚拟机'}`
       )
       await qc.invalidateQueries({ queryKey: dashboardQueryOptions().queryKey })
+      await qc.invalidateQueries({ queryKey: vmsListQueryOptions().queryKey })
     },
     onError: (e: Error) => toast.error(e.message || '导入失败'),
   })

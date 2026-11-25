@@ -1,6 +1,6 @@
 import { getVm } from '../vm/vm-registry.mjs'
 import { makeError, ErrorType, ErrorCode } from '../core/errors.mjs'
-import { panelIdentity } from './panel-acl.mjs'
+import { isOwnerScopedRole, panelIdentity } from './panel-acl.mjs'
 import { normalizeOwnerId, proxyOwnerId, vmOwnerId } from './resource-owner.mjs'
 
 const VM_COLLECTION = new Set([
@@ -21,9 +21,9 @@ export function panelVmIdFromPath(path) {
   return id
 }
 
-/** Tenant (role=user) asking for a slot it does not own; missing and foreign look the same. */
+/** Owner-scoped roles (user / manager) asking for a slot they do not own; missing and foreign look the same. */
 export function userMissesVmId(req, projectRoot, id) {
-  if (panelIdentity(req).role !== 'user') return false
+  if (!isOwnerScopedRole(panelIdentity(req).role)) return false
   const vm = id ? getVm(projectRoot, String(id)) : null
   return !vm || vmOwnerId(vm) !== normalizeOwnerId(req.panelUserId)
 }
@@ -50,7 +50,8 @@ export function denyIfUserMissesVm(req, res, { projectRoot, json, path }) {
 export function denyIfUserCannotDeleteVm(req, res, vm, json) {
   const ident = panelIdentity(req)
   if (ident.role === 'admin') return false
-  void vm
+  // 普通管理员只能删自己名下的号；user/super 仍然禁止删除。
+  if (ident.role === 'manager' && vmOwnerId(vm) === normalizeOwnerId(req.panelUserId)) return false
   json(
     res,
     403,
@@ -89,7 +90,7 @@ const PROXY_COLLECTION = new Set(['import', 'config', 'probe'])
 
 export function denyIfUserMissesProxy(req, res, { proxyPool, json, path }) {
   const ident = panelIdentity(req)
-  if (ident.role !== 'user') return false
+  if (!isOwnerScopedRole(ident.role)) return false
   const m = String(path || '').match(/^\/api\/panel\/proxies\/([^/]+)/)
   if (!m || PROXY_COLLECTION.has(m[1])) return false
   const row = (proxyPool?.state?.proxies || []).find((p) => p.id === m[1])

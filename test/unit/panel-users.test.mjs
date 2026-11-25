@@ -84,6 +84,16 @@ test('create / authenticate / change password / roles', () => {
   assert.equal(publicUserView(updated).password_hash, undefined)
 })
 
+test('manager role can be created and does not weaken last-admin protection', () => {
+  const { store } = tmpStore()
+  const admin = store.create({ username: 'admin', password: 'adminpass', role: 'admin' })
+  const manager = store.create({ username: 'mgr', password: 'manager-pass', role: 'manager' })
+  assert.equal(manager.role, 'manager')
+  assert.equal(store.authenticate('mgr', 'manager-pass').role, 'manager')
+  assert.throws(() => store.update(admin.id, { role: 'manager' }), /最后一个管理员/)
+  assert.equal(store.getById(admin.id).role, 'admin')
+})
+
 test('cannot remove or demote the last admin', () => {
   const { store } = tmpStore()
   const admin = store.create({ username: 'admin', password: 'adminpass', role: 'admin' })

@@ -15,7 +15,16 @@ const serverSrc = [
 ].join('\n')
 
 test('signed-in buyers of every panel role can open CRAG subscriptions', () => {
-  for (const role of ['user', 'super', 'admin']) assert.equal(canViewPage(role, 'crag-subscription'), true)
+  for (const role of ['user', 'manager', 'super', 'admin']) assert.equal(canViewPage(role, 'crag-subscription'), true)
+  assert.deepEqual(viewsForRole('manager'), [
+    'vm',
+    'import',
+    'keys',
+    'billing',
+    'logs',
+    'statistics',
+    'crag-subscription',
+  ])
   assert.deepEqual(viewsForRole('user'), ['vm', 'keys', 'billing', 'logs', 'statistics', 'crag-subscription'])
   assert.deepEqual(viewsForRole('super'), ['overview', 'cluster', 'logs', 'statistics', 'vm', 'crag-subscription'])
   assert.equal(canViewPage('admin', 'statistics'), true)
@@ -151,6 +160,51 @@ test('user can manage owned vm test schedules; default template write is admin-o
   assert.equal(authorizePanelRoute('PUT', '/api/panel/test-schedule/default', 'user').ok, false)
   assert.equal(authorizePanelRoute('POST', '/api/panel/test-schedule/sync', 'user').ok, true)
   assert.equal(authorizePanelRoute('PUT', '/api/panel/test-schedule/default', 'admin').ok, true)
+})
+
+test('manager can import and manage owned slots but not platform routes', () => {
+  for (const [method, p] of [
+    ['GET', '/api/panel/vms'],
+    ['GET', '/api/panel/vms/vm-01'],
+    ['POST', '/api/panel/vms/create'],
+    ['POST', '/api/panel/vms/import'],
+    ['POST', '/api/panel/vms/package'],
+    ['GET', '/api/panel/vms/vm-01/official-cc-bootstrap'],
+    ['POST', '/api/panel/vms/vm-01/official-cc-bootstrap'],
+    ['POST', '/api/panel/vms/vm-01/oauth/generate-auth-url'],
+    ['POST', '/api/panel/vms/vm-01/oauth/exchange-code'],
+    ['GET', '/api/panel/vms/vm-01/oauth/credential'],
+    ['PUT', '/api/panel/vms/vm-01/oauth/credential'],
+    ['POST', '/api/panel/vms/vm-01/credential/clear'],
+    ['DELETE', '/api/panel/vms/vm-01'],
+    ['GET', '/api/panel/proxies'],
+    ['POST', '/api/panel/proxies/import'],
+    ['POST', '/api/panel/proxies/px-1/bind'],
+    ['POST', '/api/panel/proxies/px-1/unbind'],
+    ['GET', '/api/panel/request-logs'],
+    ['GET', '/api/panel/statistics'],
+    ['GET', '/api/panel/billing'],
+    ['GET', '/api/panel/usage'],
+  ]) {
+    assert.equal(authorizePanelRoute(method, p, 'manager').ok, true, `manager ${method} ${p}`)
+  }
+  for (const [method, p] of [
+    ['POST', '/api/panel/usage'],
+    ['GET', '/api/panel/dashboard'],
+    ['GET', '/api/panel/users'],
+    ['POST', '/api/panel/users'],
+    ['GET', '/api/panel/kernels'],
+    ['POST', '/api/panel/vms/vm-01/migration'],
+    ['PATCH', '/api/panel/vms/vm-01/owner'],
+    ['PUT', '/api/panel/test-schedule/default'],
+    ['POST', '/api/panel/proxies/px-1/probe'],
+    ['GET', '/api/panel/vms/vm-01/oauth/refresh'],
+    ['POST', '/api/panel/vms/fleet-update'],
+    ['POST', '/api/panel/vms/reconcile-fingerprints'],
+    ['POST', '/api/panel/vms/slot-policy'],
+  ]) {
+    assert.equal(authorizePanelRoute(method, p, 'manager').ok, false, `manager ${method} ${p}`)
+  }
 })
 
 test('admin is unrestricted', () => {

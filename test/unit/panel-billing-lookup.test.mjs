@@ -131,6 +131,47 @@ test('usage rows of a deleted VM are not listed', (t) => {
   assert.equal(usage.data.billing.accounts[0].email, 'three@example.com')
 })
 
+test('owner-scoped usage only exposes that owner\'s accounts and totals', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-usage-owner-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  fs.mkdirSync(path.join(root, 'vms'), { recursive: true })
+  fs.writeFileSync(path.join(root, 'vms', 'vm-01.json'), JSON.stringify({ id: 'vm-01', owner_user_id: 'u1' }))
+  fs.writeFileSync(path.join(root, 'vms', 'vm-02.json'), JSON.stringify({ id: 'vm-02', owner_user_id: 'u2' }))
+  const billingRow = (vmId, cost) => ({
+    account_id: `${vmId}-uuid`,
+    vm_id: vmId,
+    today: { total_cost: cost, requests: 1, input_tokens: 10 },
+    window_5h: { total_cost: cost, requests: 1 },
+    total: { total_cost: cost, requests: 1, input_tokens: 10 },
+    total_cost: cost,
+  })
+  const usage = buildUsage({
+    accountQuota: {
+      snapshot: () => ({
+        accounts: [
+          { account_id: 'vm-01-uuid', vm_id: 'vm-01', email: 'one@example.com' },
+          { account_id: 'vm-02-uuid', vm_id: 'vm-02', email: 'two@example.com' },
+          { account_id: 'orphan-uuid', email: 'orphan@example.com' },
+        ],
+      }),
+    },
+    cfg: { paths: { project: root } },
+    requestLog: { billingStats: () => ({ accounts: [billingRow('vm-01', 2), billingRow('vm-02', 5)] }) },
+    ownerUserId: 'u1',
+  })
+  assert.deepEqual(
+    usage.data.accounts.map((a) => a.vm_id),
+    ['vm-01'],
+  )
+  assert.deepEqual(
+    usage.data.billing.accounts.map((row) => row.vm_id),
+    ['vm-01'],
+  )
+  assert.equal(usage.data.totals.total_cost, 2)
+  assert.equal(usage.data.billing.total.total_cost, 2)
+  assert.equal(usage.data.billing.today.total_cost, 2)
+})
+
 test('GPT usage row without pool email takes slot email', (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-gpt-usage-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))

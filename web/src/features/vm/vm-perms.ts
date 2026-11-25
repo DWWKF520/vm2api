@@ -56,6 +56,20 @@ export function vmPermsFor(
       remove: true,
     }
   }
+  if (role === 'manager') {
+    // 普通管理员：只管理自己的号，能改凭证/出口/删除，但看不到全局看板。
+    return {
+      ...NONE,
+      known: true,
+      power: true,
+      test: true,
+      testModels: true,
+      usageQuery: true,
+      credential: true,
+      proxy: true,
+      remove: true,
+    }
+  }
   if (role === 'user') {
     return {
       ...NONE,

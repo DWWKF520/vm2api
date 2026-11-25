@@ -125,6 +125,27 @@ test('import-style create succeeds without seed_policy or SOCKS5', async () => {
   }
 })
 
+test('manager create is owned by the manager and ignores body owner_user_id', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-create-manager-'))
+  try {
+    const { handlePanel, response } = makeCreateHandler(
+      root,
+      { name: 'mgr-slot', owner_user_id: 'u-2', start: false, auto_allocate_proxy: false },
+      null,
+      null,
+      { role: 'manager', panelUsers: { getById: () => ({ vm_create_quota: 0 }), getByUsername: () => null } },
+    )
+    await handlePanel({ method: 'POST' }, {}, new URL('http://localhost/api/panel/vms/create'))
+    assert.equal(response.status, 200, response.body?.error?.message || JSON.stringify(response.body))
+    const id = response.body?.data?.vm?.id
+    const saved = JSON.parse(fs.readFileSync(path.join(root, 'vms', `${id}.json`), 'utf8'))
+    assert.equal(saved.owner_user_id, 'u-1')
+    assert.equal(saved.origin, 'admin_assigned')
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('create preserves Tokyo in the slot, fingerprint and settings', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-create-tokyo-'))
   try {

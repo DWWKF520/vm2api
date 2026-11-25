@@ -56,9 +56,10 @@ const PASSWORD_MIN = 8
 const PASSWORD_MAX = 128
 
 const ROLE_LABELS: Record<PanelRole, string> = {
-  admin: '管理员',
+  admin: '超级管理员',
+  manager: '普通管理员',
   super: '运维',
-  user: '租户',
+  user: '用户',
 }
 
 function passwordError(pass: string, confirm: string): string {

@@ -13,10 +13,12 @@ import { Button } from '@/components/ui/button'
 import { ChoiceTiles, Segmented } from '@/components/choice-tiles'
 import { PlatformChip } from '@/components/platform-chip'
 import { StatusMark } from '@/components/status-mark'
+import { meQueryOptions } from '@/features/auth/queries'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import { proxyLabel } from '@/features/proxies/proxy-sort'
 import { routingQueryOptions } from '@/features/settings/queries'
 import { kernelProfile } from '@/features/vm/create-options'
+import { vmsListQueryOptions } from '@/features/vm/queries'
 import {
   CreateVmForm,
   SpecSheet,
@@ -316,9 +318,22 @@ function SlotReceipt({ vm, onChange }: { vm: Vm; onChange?: () => void }) {
 }
 
 export function OnboardFlow() {
-  const dash = useQuery(dashboardQueryOptions())
-  const routing = useQuery(routingQueryOptions())
+  const me = useQuery(meQueryOptions())
+  const isAdmin = me.data?.role === 'admin'
+  // 普通管理员没有 overview 权限：vms 用按 owner 裁剪的列表，routing 仅 admin 可读。
+  const dash = useQuery({ ...dashboardQueryOptions(), enabled: isAdmin })
+  const list = useQuery({
+    ...vmsListQueryOptions(),
+    enabled: !!me.data && !isAdmin,
+  })
+  const routing = useQuery({ ...routingQueryOptions(), enabled: isAdmin })
   const qc = useQueryClient()
+  const refreshVms = () =>
+    qc.invalidateQueries({
+      queryKey: isAdmin
+        ? dashboardQueryOptions().queryKey
+        : vmsListQueryOptions().queryKey,
+    })
 
   const [source, setSource] = useState<Source>('new')
   const [vmId, setVmId] = useState('')
@@ -336,7 +351,9 @@ export function OnboardFlow() {
     },
   })
 
-  const vms: Vm[] = dash.data?.vms || []
+  const vms: Vm[] = isAdmin
+    ? dash.data?.vms || []
+    : (list.data?.items as Vm[] | undefined) || []
   const empty = vms.filter((v) => !v.has_token)
   const pinned = pinnedId ? vms.find((v) => v.id === pinnedId) || null : null
   const current = pinned || vms.find((v) => v.id === vmId) || null
@@ -410,7 +427,7 @@ export function OnboardFlow() {
       } else {
         toast.error(`官方初装仍未启动。${bootstrapReason(data)}`)
       }
-      await qc.invalidateQueries({ queryKey: dashboardQueryOptions().queryKey })
+      await refreshVms()
       await boot.refetch()
     },
     onError: (error: Error) => toast.error(importErrorMessage(error)),
@@ -423,7 +440,7 @@ export function OnboardFlow() {
       }),
     onSuccess: async () => {
       toast.success('已开机')
-      await qc.invalidateQueries({ queryKey: dashboardQueryOptions().queryKey })
+      await refreshVms()
     },
     onError: (error: Error) => toast.error(importErrorMessage(error)),
   })
@@ -435,7 +452,7 @@ export function OnboardFlow() {
     if (isCodexVm(vm ?? undefined)) {
       setPendingBootstrap('')
       toast.success(ok)
-      await qc.invalidateQueries({ queryKey: dashboardQueryOptions().queryKey })
+      await refreshVms()
       return
     }
     const bs = data?.official_cc_bootstrap ?? null
@@ -449,7 +466,7 @@ export function OnboardFlow() {
       setPendingBootstrap(target)
       toast.warning(`${ok}，但官方初装未启动。${bootstrapReason(bs)}`)
     }
-    await qc.invalidateQueries({ queryKey: dashboardQueryOptions().queryKey })
+    await refreshVms()
     await qc.invalidateQueries({
       queryKey: officialCcBootstrapQueryOptions(target).queryKey,
     })
@@ -483,6 +500,7 @@ export function OnboardFlow() {
 
   const credType = credTypeOf(current ?? undefined)
   const autoOff =
+    isAdmin &&
     (routing.data?.official_cc as { enabled?: boolean } | undefined)
       ?.enabled === false
   const running = pinned?.status === 'running'

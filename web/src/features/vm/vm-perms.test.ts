@@ -37,6 +37,21 @@ describe('vmPermsFor follows panel-acl roles', () => {
     expect(p.remove).toBe(false)
   })
 
+  it('manager manages its own slots, including credentials and deletion', () => {
+    expect(vmPermsFor('manager')).toEqual({
+      known: true,
+      admin: false,
+      dashboard: false,
+      power: true,
+      test: true,
+      testModels: true,
+      usageQuery: true,
+      credential: true,
+      proxy: true,
+      remove: true,
+    })
+  })
+
   it('super only reads dashboard and toggles scheduling', () => {
     const p = vmPermsFor('super')
     expect(p).toMatchObject({

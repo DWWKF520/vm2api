@@ -3,9 +3,10 @@ import { cragShopRoute } from './crag-shop.mjs'
 /**
  * Panel RBAC.
  *
- *   admin  — full console + user management
- *   super  — overview / cluster / logs / statistics + VM page (schedule only)
- *   user   — tenant: vm (view, no reauth) / keys / billing / logs / statistics
+ *   admin    — full console + user management
+ *   manager  — 普通管理员：only the VMs it owns + import; no platform-wide data
+ *   super    — overview / cluster / logs / statistics + VM page (schedule only)
+ *   user     — tenant: vm (view, no reauth) / keys / billing / logs / statistics
  */
 
 export const PANEL_VIEWS = [
@@ -33,12 +34,23 @@ export const PANEL_VIEWS = [
 
 const ROLE_VIEWS = {
   user: ['vm', 'keys', 'billing', 'logs', 'statistics', 'crag-subscription'],
+  manager: ['vm', 'import', 'keys', 'billing', 'logs', 'statistics', 'crag-subscription'],
   super: ['overview', 'cluster', 'logs', 'statistics', 'vm', 'crag-subscription'],
   admin: PANEL_VIEWS.slice(),
 }
 
 const ROLE_CAPS = {
   user: ['panel.read', 'vm.read', 'vm.schedule', 'vm.create', 'keys.write', 'billing.read'],
+  manager: [
+    'panel.read',
+    'vm.read',
+    'vm.schedule',
+    'vm.create',
+    'vm.import',
+    'vm.write',
+    'keys.write',
+    'billing.read',
+  ],
   super: ['panel.read', 'vm.read', 'vm.schedule'],
   admin: ['*'],
 }
@@ -47,8 +59,14 @@ export function normalizePanelRole(role) {
   const r = String(role || '')
     .trim()
     .toLowerCase()
-  if (r === 'admin' || r === 'super' || r === 'user') return r
+  if (r === 'admin' || r === 'super' || r === 'manager' || r === 'user') return r
   return 'user'
+}
+
+/** Roles whose resource visibility is narrowed to the VMs they own. */
+export function isOwnerScopedRole(role) {
+  const r = normalizePanelRole(role)
+  return r === 'user' || r === 'manager'
 }
 
 export function viewsForRole(role) {
@@ -195,6 +213,49 @@ function userProxyPathAllowed() {
   return false
 }
 
+/**
+ * 普通管理员：租户白名单之外，额外开放导入流程要用的 VM/代理接口。
+ * 归属校验由 panel-tenant / panel-routes 在 handler 里完成。
+ */
+function managerVmPathAllowed(method, path) {
+  if (userVmPathAllowed(method, path)) return true
+  const m = path.match(/^\/api\/panel\/vms\/([^/]+)(?:\/(.*))?$/)
+  if (!m) return false
+  const id = m[1]
+  const rest = m[2] || ''
+  if (id === 'import' || id === 'package') return method === 'POST' && !rest
+  if (USER_VM_DENIED.has(id)) return false
+  if (method === 'GET')
+    return rest === 'official-cc-bootstrap' || rest === 'oauth/credential'
+  if (method === 'PUT' && rest === 'oauth/credential') return true
+  if (method === 'POST') {
+    return (
+      id === 'create' ||
+      rest === 'official-cc-bootstrap' ||
+      rest === 'oauth/generate-auth-url' ||
+      rest === 'oauth/exchange-code' ||
+      rest === 'credential/clear'
+    )
+  }
+  if (method === 'DELETE') return !rest
+  return false
+}
+
+function managerProxyPathAllowed(method, path) {
+  if (method === 'GET' && path === '/api/panel/proxies') return true
+  if (method === 'POST' && path === '/api/panel/proxies/import') return true
+  return method === 'POST' && /^\/api\/panel\/proxies\/[^/]+\/(?:bind|unbind)$/.test(path)
+}
+
+function isManagerAllowed(method, path) {
+  if (isUserAllowed(method, path)) return true
+  // 账号额度/消耗：handler 按 owner 收窄到自己的槽位。
+  if (method === 'GET' && path === '/api/panel/usage') return true
+  if (path.startsWith('/api/panel/vms')) return managerVmPathAllowed(method, path)
+  if (path.startsWith('/api/panel/proxies')) return managerProxyPathAllowed(method, path)
+  return false
+}
+
 function userKeyPathAllowed(method, path) {
   if (path === '/api/panel/api-keys') return method === 'GET' || method === 'POST'
   if (/^\/api\/panel\/api-keys\/[^/]+$/.test(path)) return method === 'GET' || method === 'PATCH' || method === 'DELETE'
@@ -241,6 +302,7 @@ export function authorizePanelRoute(method, path, role) {
   }
 
   if (r === 'user' && isUserAllowed(m, p)) return { ok: true, role: r }
+  if (r === 'manager' && isManagerAllowed(m, p)) return { ok: true, role: r }
   if (p === '/api/panel/onboarding' && (m === 'GET' || m === 'PUT')) return { ok: true, role: r }
   if (
     r === 'super' &&

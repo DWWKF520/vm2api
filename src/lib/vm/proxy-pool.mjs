@@ -568,7 +568,7 @@ export class ProxyPool extends EventEmitter {
    */
   panelSnapshot({ role = 'admin', ownerUserId = undefined, vms = [], nodes = [] } = {}) {
     const reveal = canRevealClusterNodes(role)
-    const owner = role === 'user' ? normalizeOwnerId(ownerUserId) : undefined
+    const owner = role === 'user' || role === 'manager' ? normalizeOwnerId(ownerUserId) : undefined
     const snap = this.snapshot({ ownerUserId: owner ? ownerUserId : undefined })
     const vmList = Array.isArray(vms) ? vms : []
     const nodeList = Array.isArray(nodes) ? nodes : []

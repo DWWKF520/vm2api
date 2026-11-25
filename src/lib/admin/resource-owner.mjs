@@ -20,6 +20,14 @@ const isAdminRole = (role) => {
   return name === 'admin' || name === 'super'
 }
 
+/** user / manager are narrowed to the resources they own. */
+const isOwnerScopedRoleName = (role) => {
+  const name = String(role || '')
+    .trim()
+    .toLowerCase()
+  return name === 'user' || name === 'manager'
+}
+
 export function normalizeOwnerId(id) {
   const s = String(id || '').trim()
   return s || null
@@ -139,7 +147,8 @@ export function geminiEnvMatchesOwnerScope(envOwnerId, scope = PLATFORM_SCOPE) {
 }
 
 export function filterVmsForPanel(vms, { role, userId } = {}) {
-  if (role === 'admin' || role === 'super') return vms
+  // Only platform roles see everything; manager/user (and unknown) are owner-scoped.
+  if (isAdminRole(role)) return vms
   const owner = normalizeOwnerId(userId)
   if (!owner) return []
   return (vms || []).filter((vm) => vmOwnerId(vm) === owner)
@@ -154,10 +163,7 @@ export function countUserCreatedVms(vms, userId) {
 export function canBindProxyToVm(proxy, vm, { role } = {}) {
   const pOwner = proxyOwnerId(proxy)
   const vOwner = vmOwnerId(vm)
-  const r = String(role || '')
-    .trim()
-    .toLowerCase()
-  if (r === 'user') return !!(pOwner && vOwner && pOwner === vOwner)
+  if (isOwnerScopedRoleName(role)) return !!(pOwner && vOwner && pOwner === vOwner)
   // admin/super: user proxies stay off the platform pool
   if (pOwner && !vOwner) return false
   return true

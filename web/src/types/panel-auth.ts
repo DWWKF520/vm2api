@@ -1,4 +1,4 @@
-export type PanelRole = 'admin' | 'super' | 'user'
+export type PanelRole = 'admin' | 'super' | 'manager' | 'user'
 
 export type MeResponse = {
   user: string

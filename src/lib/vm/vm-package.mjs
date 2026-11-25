@@ -566,7 +566,7 @@ function proxyBindAllowed(spec, vm, role, proxyPool) {
   if (!spec.proxy) return true
   let owner = null
   if (spec.proxy.kind === 'local') {
-    if (role === 'user') return false
+    if (role === 'user' || role === 'manager') return false
   } else {
     const found = proxyPool.findSocks?.(spec.proxy)
     owner = found ? found.owner_user_id : vm.owner_user_id || null
@@ -699,8 +699,14 @@ export async function commitVmPackage({
       seed_policy: standardSeedPolicy({}, { defaultEnabled: telemetryDefaultEnabled === true }),
       runtime: { type: 'docker' },
       machine: resolveMachineSpec({ config: normalizeVmConfig(), runtime: 'docker' }),
-      owner_user_id: owner.role === 'user' ? normalizeOwnerId(owner.userId) : null,
-      origin: owner.role === 'user' ? VM_ORIGIN.userCreated : VM_ORIGIN.platform,
+      owner_user_id:
+        owner.role === 'user' || owner.role === 'manager' ? normalizeOwnerId(owner.userId) : null,
+      origin:
+        owner.role === 'user'
+          ? VM_ORIGIN.userCreated
+          : owner.role === 'manager'
+            ? VM_ORIGIN.adminAssigned
+            : VM_ORIGIN.platform,
     }
     fs.mkdirSync(path.dirname(file), { recursive: true })
   } else {
