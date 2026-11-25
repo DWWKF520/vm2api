@@ -3,37 +3,31 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { execFile, execFileSync } from 'node:child_process'
+import { execFileSync } from 'node:child_process'
 import { setTimeout as delay } from 'node:timers/promises'
-import { promisify } from 'node:util'
 import { pullKernelRelease } from '../src/lib/admin/kernel-catalog.mjs'
 import { listVmRecordFiles } from '../src/lib/vm/vm-file.mjs'
 import { isCodexVm } from '../src/lib/vm/vm-kind.mjs'
 import { resolveKernelDataplane, resolveCragKernelVersion } from '../src/lib/vm/slot-engine.mjs'
-import { cragV2PackageRoot, stageCragV2Tree, verifyCragV2Tree } from '../src/lib/vm/wrap-cli-runtime.mjs'
+import {
+  cragSlotArch,
+  cragTargetArch,
+  cragV2PackageRoot,
+  stageCragV2Tree,
+  verifyCragV2Tree,
+} from '../src/lib/vm/wrap-cli-runtime.mjs'
 import { rustKernelHealth } from '../src/lib/transport/rust-kernel-client.mjs'
 import { slotExec } from '../src/lib/vm/slot-runtime.mjs'
-import { slotExecArgv } from '../src/lib/vm/slot-exec.mjs'
-import { isKvmRuntime } from '../src/lib/vm/runtime-kind.mjs'
+import {
+  cragSlotHealthy,
+  matchingCragTree,
+  runningCragCoreHashes,
+  waitForCragCore,
+} from '../src/lib/vm/crag-core-check.mjs'
 
-const execute = promisify(execFile)
-
-export async function runningCragHashes(vm, { execute: run = execute } = {}) {
-  const command =
-    'for p in /proc/[0-9]*/exe; do case "$(readlink "$p" 2>/dev/null)" in *memfd:crag-v2-core*) sha256sum "$p" || exit 1;; esac; done'
-  // Guest root can inspect memfds across guest users. A capability-dropped Docker
-  // root cannot inspect kincli's processes, so keep that container's default user.
-  const argv = slotExecArgv(vm, ['sh', '-c', command], isKvmRuntime(vm) ? { user: '0' } : {})
-  const { stdout } = await run('docker', argv, { timeout: 10_000, maxBuffer: 64 * 1024 })
-  return stdout
-    .trim()
-    .split('\n')
-    .filter(Boolean)
-    .map((line) => {
-      if (!/^[a-f0-9]{64}\s+\/proc\/\d+\/exe$/.test(line)) throw new Error('crag_process_hash_invalid')
-      return line.slice(0, 64)
-    })
-}
+// Kept as a named export for callers and tests; the implementation now ships
+// with the control plane under src/lib so the panel can reuse it.
+export const runningCragHashes = runningCragCoreHashes
 
 function records(root) {
   return listVmRecordFiles(path.join(root, 'vms'))
@@ -46,21 +40,36 @@ function records(root) {
 }
 
 export function cragUpdateInventory(root, routing) {
-  return records(root).map((vm) => {
+  const vms = records(root)
+  const targetArch = cragTargetArch(root)
+  const activeArchs = new Set([targetArch])
+  for (const vm of vms) {
+    if (
+      !isCodexVm(vm) &&
+      !vm.node_id &&
+      resolveKernelDataplane(vm, routing) === 'crag' &&
+      resolveCragKernelVersion(vm, routing) === 'v2'
+    ) {
+      const arch = cragSlotArch(root, vm)
+      if (arch && arch !== 'darwin') activeArchs.add(arch)
+    }
+  }
+  return vms.map((vm) => {
     const active =
       !isCodexVm(vm) && resolveKernelDataplane(vm, routing) === 'crag' && resolveCragKernelVersion(vm, routing) === 'v2'
     const installed = path.join(root, 'vms', vm.id, 'cli-home/.kin/crag-v2')
-    const cached = !isCodexVm(vm) && !vm.node_id && fs.existsSync(installed)
+    const slotArch = !isCodexVm(vm) && !vm.node_id ? cragSlotArch(root, vm) : ''
+    const cached = Boolean(slotArch && slotArch !== 'darwin' && activeArchs.has(slotArch) && fs.existsSync(installed))
     return { vm, installed, action: active ? 'sync' : cached ? 'cache' : 'skip' }
   })
 }
 
 // Existing non-CRAG slots can retain a dormant package. Refresh only that
 // directory, never their kernel wrapper, configuration, identity or selection.
-function refreshCachedPackage(src, dest) {
+function refreshCachedPackage(src, dest, arch) {
   const parent = fs.lstatSync(path.dirname(dest))
   if (!parent.isDirectory() || fs.lstatSync(dest).isSymbolicLink()) throw new Error('crag_cache_path_invalid')
-  const staged = stageCragV2Tree(src, dest)
+  const staged = stageCragV2Tree(src, dest, { arch })
   if (!staged.ok) throw new Error(staged.code)
   try {
     const own = (dir) => {
@@ -81,7 +90,14 @@ function refreshCachedPackage(src, dest) {
 
 export async function updateCrag(
   root,
-  { tag = '', api, pull = pullKernelRelease, health = rustKernelHealth, coreHashes = runningCragHashes } = {},
+  {
+    tag = '',
+    api,
+    pull = pullKernelRelease,
+    health = rustKernelHealth,
+    coreHashes = runningCragCoreHashes,
+    coreWait = {},
+  } = {},
 ) {
   const base = path.join(root, 'share/crag/kernels/v2')
   fs.mkdirSync(base, { recursive: true })
@@ -92,22 +108,54 @@ export async function updateCrag(
     const inventory = cragUpdateInventory(root, routing)
     const pulled = await pull(root, { kernel: 'crag', tag, latest: true })
     if (!pulled.ok) throw new Error(pulled.code || 'crag_pull_failed')
-    const src = cragV2PackageRoot(root)
-    const verified = verifyCragV2Tree(src)
-    if (!verified.ok) throw new Error(verified.code)
-    const manifest = fs.readFileSync(path.join(src, 'manifest.json'))
-    const expectedCore = verified.manifest.payload.plaintext_sha256
-    const matchingTree = (dir) =>
-      verifyCragV2Tree(dir).ok && fs.readFileSync(path.join(dir, 'manifest.json')).equals(manifest)
-    const matchingCore = (hashes) => hashes.length === 1 && hashes[0] === expectedCore
+    const targetArch = cragTargetArch(root)
+    const extraArchs = new Set()
+    for (const { vm, action } of inventory) {
+      if (action !== 'sync' || vm.node_id) continue
+      const slotArch = cragSlotArch(root, vm)
+      if (slotArch && slotArch !== 'darwin' && slotArch !== targetArch) extraArchs.add(slotArch)
+    }
+    const pinnedTag = pulled.release?.tag || tag
+    for (const arch of extraArchs) {
+      const extraPulled = await pull(root, { kernel: 'crag', tag: pinnedTag, latest: !pinnedTag }, { arch })
+      if (!extraPulled.ok) throw new Error(extraPulled.code || 'crag_pull_failed')
+    }
+    const packagesByArch = new Map()
+    const packageForArch = (arch) => {
+      const resolvedArch = arch || targetArch
+      if (packagesByArch.has(resolvedArch)) return packagesByArch.get(resolvedArch)
+      const pkgSrc = cragV2PackageRoot(root, resolvedArch)
+      const pkgVerified = verifyCragV2Tree(pkgSrc, { arch: resolvedArch })
+      if (!pkgVerified.ok) throw new Error(pkgVerified.code)
+      const pkg = {
+        src: pkgSrc,
+        manifest: fs.readFileSync(path.join(pkgSrc, 'manifest.json')),
+        expectedCore: pkgVerified.manifest.payload.plaintext_sha256,
+      }
+      packagesByArch.set(resolvedArch, pkg)
+      return pkg
+    }
+    const primaryPkg = packageForArch(targetArch)
+    const { manifest } = primaryPkg
+    const matchingTree = (dir, vm) => {
+      const slotArch = vm ? cragSlotArch(root, vm) : targetArch
+      const pkg = packageForArch(slotArch)
+      return matchingCragTree(dir, pkg.manifest, {
+        verify: (treeDir) => verifyCragV2Tree(treeDir, { arch: slotArch }),
+      })
+    }
+    const matchingCore = (hashes, vm) => {
+      const expectedCore = packageForArch(vm ? cragSlotArch(root, vm) : targetArch).expectedCore
+      return hashes.length === 1 && hashes[0] === expectedCore
+    }
 
     const targets = []
     for (const { vm, action, installed } of inventory) {
       if (action !== 'sync') continue
       if (
         !vm.node_id &&
-        matchingTree(installed) &&
-        (vm.status === 'stopped' || (vm.status === 'running' && matchingCore(await coreHashes(vm))))
+        matchingTree(installed, vm) &&
+        (vm.status === 'stopped' || (vm.status === 'running' && matchingCore(await coreHashes(vm), vm)))
       )
         continue
       targets.push({ id: vm.id, kernel: 'crag' })
@@ -152,20 +200,25 @@ export async function updateCrag(
       const result = results.get(vm.id)
       const status = result?.status ?? vm.status
       const item = { id: vm.id, action, status, node_id: vm.node_id || null, ok: true }
-      if (action === 'cache' && !matchingTree(installed)) refreshCachedPackage(src, installed)
-      if (action !== 'skip' && !vm.node_id && !matchingTree(installed))
+      const slotArch = cragSlotArch(root, vm)
+      if (action === 'cache' && !matchingTree(installed, vm))
+        refreshCachedPackage(packageForArch(slotArch).src, installed, slotArch)
+      if (action !== 'skip' && !vm.node_id && !matchingTree(installed, vm))
         throw new Error(`crag_installed_hash_mismatch:${vm.id}`)
       if (action === 'sync' && vm.node_id) {
         item.verified_by = 'panel_install'
       } else if (action === 'sync' && status === 'running') {
         const current = JSON.parse(fs.readFileSync(path.join(root, 'vms', `${vm.id}.json`), 'utf8'))
         if (current.node_id) throw new Error(`crag_inventory_changed:${vm.id}`)
-        const hashes = await coreHashes(current)
-        if (!matchingCore(hashes)) throw new Error(`crag_running_core_mismatch:${vm.id}`)
-        const h = await health(slotExec(root, current), { timeoutMs: 3000 })
-        if (h?.healthy !== true || h.runtime_variant !== 'crag-v2' || h.license_valid !== true)
+        const expectedCore = packageForArch(slotArch).expectedCore
+        const core = await waitForCragCore(current, expectedCore, { coreHashes, sleep: delay, ...coreWait })
+        if (!core.ok) throw new Error(`${core.code}:${vm.id}`)
+        if (!(await cragSlotHealthy(slotExec(root, current), { health })))
           throw new Error(`crag_slot_not_healthy:${vm.id}`)
-        item.running_core_sha256 = hashes[0]
+        // Cores spawn lazily. With the installed tree already hash-verified,
+        // a slot that has none up yet is pending, not inconsistent.
+        if (core.state === 'verified') item.running_core_sha256 = core.sha
+        else item.core_pending = true
       }
       items.push(item)
     }

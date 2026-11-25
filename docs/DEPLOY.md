@@ -22,9 +22,13 @@ VM2API_DB_SECRET='再一串'
 
 | 容器 | 说明 |
 |---|---|
-| `vm2api` | 控制面。Compose **只起这一个** |
+| `vm2api` | 控制面（`network_mode: host`） |
+| `vm2api-postgres` | PostgreSQL 18 主库（仅绑定 `127.0.0.1:5432`，全新安装默认启用；使用外部云库时可 `--no-deps` 跳过） |
+| `vm2api-redis` | Redis 8 L2 缓存（仅绑定 `127.0.0.1:6379`，可选，不可用时自动降级 L1） |
 | `kin-<槽>` | 每个**已启动**的槽 1 个 |
-| 没有 | 未启动的槽；同机其它项目的 postgres / newapi 等 |
+| 没有 | 未启动的槽；同机其它项目的独立数据库 |
+
+> **PostgreSQL 一键安装与存量 SQLite 无缝迁移**：支持使用 `curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install-pg.sh | sudo bash` 自动补装缺失的 Docker / `postgresql-client` / Node(`pg`,`ioredis`) 依赖并完成全新部署或存量无缝迁移；普通 `upgrade` 与面板更新均会自动保留未迁移的 `data/kin.db`（不会误启空 PG 或抢占已有 5432/6379 端口），详情见 [PostgreSQL 迁移指南](POSTGRES_MIGRATION.md)。
 
 不是一个父容器里多个子进程。
 
@@ -89,6 +93,8 @@ sudo bash /opt/vm2api/deploy/install.sh changelog
 ```
 
 保留 `.env` / `vms/` / `data/`。一键更新会把新版 `share/wrap-cli`（包括 `kin-kernel.bin`、`cli-node`、`cc-node`）同步到本机槽并重启槽内 dataplane；集群槽使用同一份二进制加上当前 Go `kin-worker` 遥测重建槽位镜像，再换容器，不改凭证和指纹。如需暂时跳过可加 `--no-sync-wrap`。管理台 **设置 → 关于** 可复制同一条命令、看 changelog。指定版本：`--version v1.2.22`。槽位重建可选「保留原数据」或「重建新特征」。
+
+在 Ubuntu 24.04 等使用 apt 的 Linux amd64 宿主上，一键安装和升级会补齐缺少的 Gemini 宿主依赖，并自动准备 [Gemini 默认组件](gemini-host.md)。管理员在「导入 → Gemini」输入兑换码激活；已有 Gemini 载荷不会被替换。`--no-start` 不安装依赖，也不下载或启动 Gemini。
 
 首次登录后，在「用户」中找到当前管理员，点击「改密码」设置至少 8 位的新密码。默认密码管理员也会写入用户列表；修改后数据库密码优先，重启或更新不会被 `.env` 中的旧密码覆盖。
 
@@ -217,8 +223,8 @@ docker exec kin-<槽> curl -sS -o /dev/null -w '%{http_code}\n' --max-time 10 ht
 Node 听 `:8787`。HTTPS 放在 nginx。
 
 ```nginx
-# 集群页 / 槽位运维终端是 WebSocket：必须透传 Upgrade，并直连 Node（前面若有会丢 Upgrade 的网关，也要绕过）。
-location ~ ^/api/panel/(cluster/nodes|vms)/[^/]+/shell$ {
+# 集群、槽位和 Gemini 终端是 WebSocket：必须透传 Upgrade，并直连 Node。
+location ~ ^/api/panel/((cluster/nodes|vms)/[^/]+/shell|gemini/environments/[^/]+/terminal/ws)$ {
   proxy_pass http://127.0.0.1:8787;
   proxy_http_version 1.1;
   proxy_set_header Host $host;
@@ -251,11 +257,17 @@ location / {
 }
 ```
 
-`Connection ""` 会剥掉 Upgrade，终端或 Responses WS 握手拿不到 101，所以 shell / responses 路径单独放在前面。生产机的 Go 前门在 `:8787`、Node 在 `:8788` 时，这些 location 必须 `proxy_pass` 到 Node。终端症状和核对命令见 [nginx-shell.md](nginx-shell.md)。
+`Connection ""` 会剥掉 Upgrade，终端或 Responses WS 握手拿不到 101。生产机的 Go 前门在 `:8787`、Node 在 `:8788` 时，上述两个 WebSocket location 必须 `proxy_pass` 到 Node；若自定义反代拆分了 API 路由而非统一 `location /`，还需将 `/v1beta/` 一并转发到网关，避免 Google Gemini SDK 请求落到静态页返回 405/HTML。终端症状和核对命令见 [nginx-shell.md](nginx-shell.md)。
 
 ## 本机 Node（备选）
 
 `npm run fetch:payload` 拉 `bin/kin-{kernel,codex-kernel,oauth-auth}` 与 `share/`；`npm run build:egress && npm run build:worker`；`npm ci`、`pnpm -C web install --frozen-lockfile && npm run build:web`；以及占位 `vms/active.json`。单元：[deploy/vm2api.service](deploy/vm2api.service)。细节见 [BUILD.md](BUILD.md)。
+
+## 不停服升级（蓝绿）
+
+普通升级要重启控制面，期间请求挂住、长流可能被砍。单机可以改用蓝绿：haproxy 在前，两个颜色轮流接班，切换约 1 秒、旧实例在后台跑完长流。见 [BLUEGREEN.md](BLUEGREEN.md)。
+
+切到蓝绿后，升级一律用 `deploy/bluegreen/bg-deploy.sh`：`install.sh` 只更新文件、不再 `compose up`；直接 `docker compose up -d` 起来的单容器会拒绝启动（`vm2api_bluegreen_install`）。
 
 ## 一键安装 / 更新
 

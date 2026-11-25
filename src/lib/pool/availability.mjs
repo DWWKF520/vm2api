@@ -335,7 +335,7 @@ export function evaluateAccount({
     )
   }
 
-  // sub2api IsSchedulable: live rate_limit_reset_at / overload_until win over passive Extra.
+  // Live rate_limit_reset_at / overload_until take precedence over passive usage data.
   if (hardBlock?.until > now) {
     const overloaded = hardBlock.reason === 'overloaded'
     return finish(base, {
@@ -502,9 +502,9 @@ export function evaluateAccount({
   })
 }
 
-/** Extra 5h/7d reject reasons that write restriction, not 调度关. */
+/** Extra quota-window reject reasons (5h / 7d / 24h / …) that write restriction, not 调度关. */
 export function isQuotaWindowReason(reason) {
-  return /^(quota_5h|quota_7d)/.test(String(reason || ''))
+  return /^quota_\d+[mhd]/.test(String(reason || ''))
 }
 
 /** Account-scope quota / 429 parks stored on temp_unschedulable_* + runtime cooldown. */
@@ -532,6 +532,7 @@ export function resolveScheduleState({
   availability = {},
   restrictionUntil = null,
   restrictionReason = null,
+  kernelFaulted = false,
   circuit = null,
   seats = null,
   sessions = null,
@@ -546,6 +547,7 @@ export function resolveScheduleState({
     vm: record,
     availability,
     restrictionReason,
+    kernelFaulted,
     restrictionUntil,
     circuit,
     seats,

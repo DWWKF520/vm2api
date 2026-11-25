@@ -1,33 +1,38 @@
 /**
- * Multi API-key store (sub2api-inspired, SQLite-backed).
+ * Multi-key API key store (SQLite-backed).
  *
- * Fields aligned to sub2api basics:
- *   name, status, expires_at, quota (+ used), rate windows → rpm,
- *   concurrency (per-key, sub2api puts this on User).
+ * Managed keys have a name, status, expiry, spend quota and windows, an RPM
+ * limit, and a per-key concurrency limit.
  *
  * Master env key KIN_API_KEY is separate and unlimited.
  * Managed keys live in the `api_keys` table (see lib/db/).
- * Transient state (inflight concurrency, RPM buckets) stays in memory,
- * mirroring sub2api's Redis-transient split.
+ * Transient state (inflight concurrency, RPM buckets) stays in memory.
  *
  * Auth always goes through `key_hash` (HMAC). `key_secret` is a separate
  * at-rest copy of the plaintext — encrypted with KIN_DB_SECRET when set — so
  * the panel can re-reveal a key for copying after creation.
  */
 
-import { keyScopeFromRecord, normalizeKeyScope } from './key-scope.mjs'
+import {
+  keyScopeFromRecord,
+  keyTierPolicyFromRecord,
+  normalizeKeyScope,
+  normalizeMultiTierKeyConfig,
+} from './key-scope.mjs'
 import { normalizeKeyAllowedModels, parseKeyAllowedModels } from './key-models.mjs'
 import { VmPoolsRepo } from '../db/repos/vm-pools-repo.mjs'
 import crypto from 'node:crypto'
-import { resolveStoreDb } from '../db/database.mjs'
+import { DB_INSTANCE_ID, getDb, isDbOpen, resolveStoreDb } from '../db/database.mjs'
 import { ApiKeysRepo } from '../db/repos/api-keys-repo.mjs'
 import { maybeEncrypt, maybeDecrypt } from '../db/secure.mjs'
 import { calculateCost, normalizeUsage } from './pricing.mjs'
 import { UsersRepo } from '../db/repos/users-repo.mjs'
+import { getCacheRuntime } from '../cache/index.mjs'
+import { ErrorType, makeError } from '../core/errors.mjs'
 
 const KEY_PREFIX = 'sk-vm-'
 const HASH_MARKER = 'hmac:'
-// sub2api USD rate windows; ApiKeysRepo opens one at the first spend.
+// USD spend windows open on the first spend recorded by ApiKeysRepo.
 const RATE_WINDOWS = [
   { name: '5h', limit: 'rate_limit_5h', usage: 'usage_5h', start: 'window_5h_start', ms: 5 * 3600_000 },
   { name: '1d', limit: 'rate_limit_1d', usage: 'usage_1d', start: 'window_1d_start', ms: 24 * 3600_000 },
@@ -134,8 +139,12 @@ export function publicKeyView(rec, { reveal = false } = {}) {
     requests: rec.requests || 0,
     tokens_in: rec.tokens_in || 0,
     tokens_out: rec.tokens_out || 0,
-    category: rec.category === 'api' ? 'api' : 'oauth',
-    api_endpoint_id: rec.category === 'api' ? (rec.api_endpoint_id ?? null) : null,
+    category: rec.category === 'api' ? 'api' : rec.category === 'all' ? 'all' : 'oauth',
+    api_endpoint_id: rec.category === 'api' || rec.category === 'all' ? (rec.api_endpoint_id ?? null) : null,
+    permission_tier: keyTierPolicyFromRecord(rec).permission_tier,
+    owner_id: keyTierPolicyFromRecord(rec).owner_id,
+    allowed_endpoints: keyTierPolicyFromRecord(rec).allowed_endpoints,
+    allowed_gemini_envs: keyTierPolicyFromRecord(rec).allowed_gemini_envs,
     ...keyScopeFromRecord(rec),
     allowed_models: parseKeyAllowedModels(rec.allowed_models),
     inflight: undefined, // filled by store.snapshot
@@ -168,7 +177,7 @@ export class ApiKeyStore {
     this.users = new UsersRepo(this.db)
   }
 
-  /** sub2api: an api key of a disabled/deleted user must not authenticate. */
+  /** Keys owned by disabled or deleted users cannot authenticate. */
   _ownerActive(rec) {
     if (!rec?.user_id) return true // legacy unowned keys keep working
     try {
@@ -180,14 +189,35 @@ export class ApiKeyStore {
     }
   }
 
-  /** Re-read from DB (no-op cache-wise; kept for API compat + post-restore). */
-  reload() {}
+  /** Re-read from DB and clear cached auth entries. */
+  reload() {
+    getCacheRuntime()
+      .apiKeys.invalidateAll()
+      .catch(() => {})
+  }
 
   /** Re-bind to a fresh DB connection (after backup restore). */
   rebind(db) {
     this.db = db
     this.repo = new ApiKeysRepo(db)
     this.users = new UsersRepo(db)
+    getCacheRuntime()
+      .apiKeys.invalidateAll()
+      .catch(() => {})
+  }
+
+  _cacheKey(hash) {
+    if (!hash) return ''
+    if (isDbOpen() && this.db === getDb()) return hash
+    return `${this.db?.[DB_INSTANCE_ID] || 'isolated'}:${hash}`
+  }
+
+  _invalidateHash(hash, reason = 'updated') {
+    const ck = this._cacheKey(hash)
+    if (ck)
+      getCacheRuntime()
+        .apiKeys.invalidateByHash(ck, reason)
+        .catch(() => {})
   }
 
   list({ reveal = false } = {}) {
@@ -212,8 +242,17 @@ export class ApiKeyStore {
   authenticate(token) {
     if (!token) return { ok: false, reason: 'missing' }
     const hash = this._hash(token)
+    const cacheKey = this._cacheKey(hash)
+    const apiKeyCache = getCacheRuntime().apiKeys
+    const cached = apiKeyCache.getSync(cacheKey)
+    if (cached.hit) {
+      if (!cached.value) return { ok: false, reason: 'invalid' }
+      if (!this._ownerActive(cached.value)) return { ok: false, reason: 'user_disabled' }
+      return { ok: true, record: cached.value }
+    }
     const indexed = this.repo.getByHash(hash)
     if (indexed) {
+      apiKeyCache.putSync(cacheKey, indexed)
       if (!this._ownerActive(indexed)) return { ok: false, reason: 'user_disabled' }
       return { ok: true, record: indexed }
     }
@@ -226,9 +265,12 @@ export class ApiKeyStore {
         rec.key_suffix = String(token).slice(-4)
         rec.key_secret = maybeEncrypt(token)
         rec.key = HASH_MARKER + hash
-        return { ok: true, record: this.repo.update(rec) }
+        const updated = this.repo.update(rec)
+        apiKeyCache.putSync(cacheKey, updated)
+        return { ok: true, record: updated }
       }
     }
+    apiKeyCache.putSync(cacheKey, null)
     return { ok: false, reason: 'invalid' }
   }
 
@@ -247,12 +289,8 @@ export class ApiKeyStore {
       throw Object.assign(new Error('key already exists'), { code: 'key_exists' })
     }
 
-    const category =
-      String(input.category || 'oauth')
-        .trim()
-        .toLowerCase() === 'api'
-        ? 'api'
-        : 'oauth'
+    const multiTier = normalizeMultiTierKeyConfig(input, { partial: false })
+    const category = multiTier.category
     const rec = {
       id: 'key_' + crypto.randomBytes(6).toString('hex'),
       name,
@@ -281,24 +319,31 @@ export class ApiKeyStore {
       tokens_in: 0,
       tokens_out: 0,
       category,
+      permission_tier: multiTier.permission_tier,
+      owner_id: multiTier.owner_id,
+      allowed_endpoints: JSON.stringify(multiTier.allowed_endpoints),
+      allowed_gemini_envs: JSON.stringify(multiTier.allowed_gemini_envs),
       ...storedKeyScope(
         normalizeKeyScope(
           {
             group_type: input.group_type,
             allowed_vms: input.allowed_vms,
             category,
+            permission_tier: multiTier.permission_tier,
+            owner_id: multiTier.owner_id,
             ...(Object.prototype.hasOwnProperty.call(input, 'vm_pool_id') ? { vm_pool_id: input.vm_pool_id } : {}),
           },
           { isApi: category === 'api' },
         ),
       ),
-      api_endpoint_id: category === 'api' ? (input.api_endpoint_id ?? null) : null,
+      api_endpoint_id: category === 'api' || category === 'all' ? (input.api_endpoint_id ?? null) : null,
       allowed_models: JSON.stringify(normalizeKeyAllowedModels(input.allowed_models)),
     }
     if (rec.expires_at && Number.isNaN(Date.parse(rec.expires_at))) {
       throw Object.assign(new Error('invalid expires_at'), { code: 'invalid_expires_at' })
     }
     const stored = this.repo.insert(rec)
+    this._invalidateHash(keyHash, 'created')
     return { ...stored, key, _plain_key: key }
   }
 
@@ -342,18 +387,26 @@ export class ApiKeyStore {
     ) {
       rec.status = 'active'
     }
-    if (patch.category != null) {
-      rec.category = String(patch.category).trim().toLowerCase() === 'api' ? 'api' : 'oauth'
-    }
-    if (rec.category !== 'api') rec.api_endpoint_id = null
+    const multiTier = normalizeMultiTierKeyConfig(patch, { partial: true, current: rec })
+    rec.category = multiTier.category
+    rec.permission_tier = multiTier.permission_tier
+    rec.owner_id = multiTier.owner_id
+    rec.allowed_endpoints = JSON.stringify(multiTier.allowed_endpoints)
+    rec.allowed_gemini_envs = JSON.stringify(multiTier.allowed_gemini_envs)
+    if (rec.category !== 'api' && rec.category !== 'all') rec.api_endpoint_id = null
     else if (Object.hasOwn(patch, 'api_endpoint_id')) rec.api_endpoint_id = patch.api_endpoint_id ?? null
-    const scope = normalizeKeyScope(patch, { partial: true, current: rec, isApi: rec.category === 'api' })
+    const scope = normalizeKeyScope(
+      { ...patch, category: rec.category, permission_tier: rec.permission_tier, owner_id: rec.owner_id },
+      { partial: true, current: rec, isApi: rec.category === 'api' },
+    )
     if (scope) Object.assign(rec, storedKeyScope(scope))
     if (Object.hasOwn(patch, 'allowed_models')) {
       rec.allowed_models = JSON.stringify(normalizeKeyAllowedModels(patch.allowed_models))
     }
     rec.updated_at = nowIso()
-    return this.repo.update(rec)
+    const updated = this.repo.update(rec)
+    this._invalidateHash(rec.key_hash, 'updated')
+    return updated
   }
 
   /**
@@ -377,6 +430,7 @@ export class ApiKeyStore {
     if (this.repo.getByHash(keyHash)) {
       throw Object.assign(new Error('key already exists'), { code: 'key_exists' })
     }
+    const prevHash = rec.key_hash
     rec.key = HASH_MARKER + keyHash
     rec.key_hash = keyHash
     rec.key_prefix = key.slice(0, 10)
@@ -384,14 +438,21 @@ export class ApiKeyStore {
     rec.key_secret = maybeEncrypt(key)
     rec.updated_at = nowIso()
     const stored = this.repo.update(rec)
+    this._invalidateHash(prevHash, 'rotated')
+    this._invalidateHash(keyHash, 'rotated')
     return { ...stored, key, _plain_key: key }
   }
 
   remove(id) {
+    const prev = this.repo.getById(id)
     const removed = this.repo.remove(id)
     if (!removed) return false
     this.inflight.delete(id)
     this.rpmBuckets.delete(id)
+    if (prev?.key_hash) this._invalidateHash(prev.key_hash, 'removed')
+    getCacheRuntime()
+      .billing.invalidateApiKey(id)
+      .catch(() => {})
     return true
   }
 
@@ -400,23 +461,65 @@ export class ApiKeyStore {
     return Date.parse(rec.expires_at) <= now
   }
 
-  _rpmCount(id, now = Date.now()) {
+  _rpmState(id, now = Date.now()) {
     const windowMs = 60_000
     let arr = this.rpmBuckets.get(id) || []
     arr = arr.filter((t) => now - t < windowMs)
     this.rpmBuckets.set(id, arr)
-    return arr.length
+    return { count: arr.length, timestamps: arr }
+  }
+
+  _rpmCount(id, now = Date.now()) {
+    return this._rpmState(id, now).count
   }
 
   /**
    * Pre-flight gate for a managed key. Does not acquire concurrency.
-   * @returns {{ ok: true } | { ok: false, code, message, status }}
+   * Monetary limits return 402; request-count, RPM, and concurrency limits return 429.
+   * Over-limit verdicts include uniform `limit_type`, `current`, `limit`, `remaining`,
+   * `reset_at`, and `retry_after` (seconds) while preserving legacy `detail` keys.
+   * @returns {{ ok: true } | { ok: false, code, message, status, limit_type?, current?, limit?, remaining?, reset_at?, retry_after?, detail? }}
    */
   canAccept(rec, now = Date.now()) {
     if (!rec) return { ok: false, code: 'invalid_api_key', message: 'Invalid credentials', status: 401 }
     if (rec.status !== 'active') {
       if (rec.status === 'quota_exhausted') {
-        return { ok: false, code: 'api_key_quota_exhausted', message: 'API key quota exhausted', status: 429 }
+        const hasUsdQuota = (rec.quota ?? 0) > 0
+        const hasReqQuota = (rec.quota_requests ?? 0) > 0
+        const usdExhausted = hasUsdQuota && (rec.quota_used ?? 0) >= rec.quota
+        if (!usdExhausted && hasReqQuota && (rec.quota_requests_used ?? 0) >= rec.quota_requests) {
+          const current = Number(rec.quota_requests_used) || 0
+          const limit = rec.quota_requests
+          return {
+            ok: false,
+            code: 'api_key_quota_exhausted',
+            message: 'API key quota exhausted',
+            status: 429,
+            limit_type: 'requests_quota',
+            current,
+            limit,
+            remaining: 0,
+            reset_at: null,
+            retry_after: null,
+            detail: { quota_requests: rec.quota_requests, quota_used: rec.quota_requests_used },
+          }
+        }
+        const current = money(Number(rec.quota_used) || 0)
+        const limit = hasUsdQuota ? rec.quota : null
+        const remaining = limit != null ? money(Math.max(0, limit - current)) : 0
+        return {
+          ok: false,
+          code: 'api_key_quota_exhausted',
+          message: hasUsdQuota ? 'API key USD quota exhausted' : 'API key quota exhausted',
+          status: 402,
+          limit_type: 'usd_quota',
+          current,
+          limit,
+          remaining,
+          reset_at: null,
+          retry_after: null,
+          detail: hasUsdQuota ? { quota: rec.quota, quota_used: rec.quota_used } : undefined,
+        }
       }
       return { ok: false, code: 'api_key_disabled', message: 'API key is disabled', status: 403 }
     }
@@ -424,44 +527,81 @@ export class ApiKeyStore {
       return { ok: false, code: 'api_key_expired', message: 'API key has expired', status: 403 }
     }
     if (rec.quota_requests > 0 && (rec.quota_requests_used ?? 0) >= rec.quota_requests) {
+      const current = Number(rec.quota_requests_used) || 0
+      const limit = rec.quota_requests
       return {
         ok: false,
         code: 'api_key_quota_exhausted',
         message: 'API key quota exhausted',
         status: 429,
+        limit_type: 'requests_quota',
+        current,
+        limit,
+        remaining: 0,
+        reset_at: null,
+        retry_after: null,
         detail: { quota_requests: rec.quota_requests, quota_used: rec.quota_requests_used },
       }
     }
     if ((rec.quota ?? 0) > 0 && (rec.quota_used ?? 0) >= rec.quota) {
+      const current = money(Number(rec.quota_used) || 0)
+      const limit = rec.quota
       return {
         ok: false,
         code: 'api_key_quota_exhausted',
         message: 'API key USD quota exhausted',
-        status: 429,
+        status: 402,
+        limit_type: 'usd_quota',
+        current,
+        limit,
+        remaining: 0,
+        reset_at: null,
+        retry_after: null,
         detail: { quota: rec.quota, quota_used: rec.quota_used },
       }
     }
-    // sub2api rate windows: limit > 0 and the current window is still open
+    // Enforce spend limits only for open windows with a positive limit.
     for (const win of RATE_WINDOWS) {
       const w = rateWindow(rec, win, now)
       if (w.limit > 0 && w.open && w.used >= w.limit) {
+        const limitType = `spend_${win.name}`
+        const current = money(w.used)
+        const resetMs = w.start + win.ms
+        const resetAt = new Date(resetMs).toISOString()
+        const retryAfter = Math.max(1, Math.ceil((resetMs - now) / 1000))
         return {
           ok: false,
           code: 'api_key_rate_limit',
           message: `API key ${win.name} spend limit exceeded`,
-          status: 429,
+          status: 402,
+          limit_type: limitType,
+          current,
+          limit: w.limit,
+          remaining: 0,
+          reset_at: resetAt,
+          retry_after: retryAfter,
           detail: { limit: w.limit, used: w.used },
         }
       }
     }
     if (rec.rpm > 0) {
-      const n = this._rpmCount(rec.id, now)
+      const { count: n, timestamps } = this._rpmState(rec.id, now)
       if (n >= rec.rpm) {
+        const blockingTs = timestamps[Math.max(0, timestamps.length - rec.rpm)]
+        const resetMs = blockingTs != null ? blockingTs + 60_000 : now + 60_000
+        const resetAt = new Date(resetMs).toISOString()
+        const retryAfter = Math.max(1, Math.ceil((resetMs - now) / 1000))
         return {
           ok: false,
           code: 'api_key_rate_limit',
           message: `API key rate limit exceeded (${rec.rpm}/min)`,
           status: 429,
+          limit_type: 'rpm',
+          current: n,
+          limit: rec.rpm,
+          remaining: 0,
+          reset_at: resetAt,
+          retry_after: retryAfter,
           detail: { rpm: rec.rpm, current: n },
         }
       }
@@ -473,10 +613,16 @@ export class ApiKeyStore {
         code: 'api_key_concurrency_limit',
         message: `API key concurrency limit (${rec.max_concurrency})`,
         status: 429,
+        limit_type: 'key_concurrency',
+        current: inflight,
+        limit: rec.max_concurrency,
+        remaining: 0,
+        reset_at: null,
+        retry_after: 1,
         detail: { inflight, max: rec.max_concurrency },
       }
     }
-    // sub2api user-level cap: sum of inflight across all of the owner's keys.
+    // The user-level cap counts inflight requests across all of the owner's keys.
     // The operator (admin) is never capped: its traffic is the platform's own.
     if (rec.user_id) {
       const cap = this._userConcurrencyCap(rec.user_id)
@@ -488,6 +634,12 @@ export class ApiKeyStore {
             code: 'user_concurrency_limit',
             message: `User concurrency limit (${cap})`,
             status: 429,
+            limit_type: 'user_concurrency',
+            current: total,
+            limit: cap,
+            remaining: 0,
+            reset_at: null,
+            retry_after: 1,
             detail: { inflight: total, max: cap },
           }
         }
@@ -551,7 +703,21 @@ export class ApiKeyStore {
         last_used_at: rec.last_used_at || null,
       },
       accepting: gate.ok,
-      blocked_by: gate.ok ? null : { code: gate.code, message: gate.message, status: gate.status },
+      blocked_by: gate.ok
+        ? null
+        : gate.limit_type
+          ? {
+              code: gate.code,
+              message: gate.message,
+              status: gate.status,
+              limit_type: gate.limit_type,
+              current: gate.current,
+              limit: gate.limit,
+              remaining: gate.remaining,
+              reset_at: gate.reset_at ?? null,
+              retry_after: gate.retry_after ?? null,
+            }
+          : { code: gate.code, message: gate.message, status: gate.status },
       usd: limitView(Number(rec.quota) || 0, Number(rec.quota_used) || 0),
       windows,
       requests: limitView(Number(rec.quota_requests) || 0, Number(rec.quota_requests_used) || 0),
@@ -597,7 +763,7 @@ export class ApiKeyStore {
       } catch {}
     }
     if (billed == null) billed = Number(usage.cost ?? usage.actual_cost) || 0
-    // key quota/windows track actual (group-rated) spend, sub2api-style
+    // Key quotas and spend windows track the cost after applying the group rate.
     const rate = Number.isFinite(Number(rateMultiplier)) ? Number(rateMultiplier) : 1
     const cost = billed * rate
     const rec = this.repo.recordUsage(id, {
@@ -607,11 +773,23 @@ export class ApiKeyStore {
       cache_creation_tokens: Number(normalized.cache_creation_input_tokens ?? normalized.cache_creation_tokens) || 0,
       cost,
     })
-    // sub2api: the billing write flips the key when the USD quota runs out
+    // Mark the key as quota-exhausted when recorded spend reaches its USD quota.
+    let finalRec = rec
     if (rec && rec.status === 'active' && (rec.quota ?? 0) > 0 && (rec.quota_used ?? 0) >= rec.quota) {
-      this.repo.update({ ...rec, status: 'quota_exhausted', updated_at: nowIso() })
+      finalRec = this.repo.update({ ...rec, status: 'quota_exhausted', updated_at: nowIso() })
     }
-    return rec
+    if (finalRec?.key_hash) {
+      getCacheRuntime().apiKeys.putSync(this._cacheKey(finalRec.key_hash), finalRec)
+    }
+    if (cost > 0) {
+      const billing = getCacheRuntime().billing
+      for (const win of RATE_WINDOWS) {
+        if ((finalRec?.[win.limit] ?? 0) > 0) {
+          billing.recordKeyWindowUsage(id, win.name, cost, win.ms).catch(() => {})
+        }
+      }
+    }
+    return finalRec
   }
 
   snapshot() {
@@ -629,4 +807,51 @@ export class ApiKeyStore {
       .update(String(token || ''))
       .digest('hex')
   }
+}
+
+/**
+ * Build a uniform gateway error payload (+ optional `Retry-After` header) from
+ * an `ApiKeyStore.canAccept` / `acquire` rejection while preserving legacy `error.type`.
+ */
+export function apiKeyGateDetails(gate = {}) {
+  const base = gate.detail && typeof gate.detail === 'object' ? { ...gate.detail } : {}
+  if (gate.limit_type) {
+    base.limit_type = gate.limit_type
+    base.current = gate.current ?? null
+    base.limit = gate.limit ?? null
+    base.remaining = gate.remaining ?? 0
+    base.reset_at = gate.reset_at ?? null
+    if (gate.retry_after != null) base.retry_after = gate.retry_after
+  }
+  return Object.keys(base).length ? base : undefined
+}
+
+export function makeApiKeyGateError(gate = {}) {
+  const code = gate.code || 'invalid_api_key'
+  const status = gate.status || 401
+  let type = ErrorType.PERMISSION
+  if (status === 401 || code === 'invalid_api_key') {
+    type = ErrorType.AUTH
+  } else if (code === 'api_key_quota_exhausted') {
+    type = ErrorType.QUOTA
+  } else if (
+    code === 'api_key_rate_limit' ||
+    code === 'api_key_concurrency_limit' ||
+    code === 'user_concurrency_limit' ||
+    status === 429
+  ) {
+    type = ErrorType.RATE_LIMIT
+  }
+  const err = makeError({
+    type,
+    code,
+    message: gate.message || code,
+    status,
+    details: apiKeyGateDetails(gate),
+  })
+  const retryAfter = Number(gate.retry_after)
+  if (Number.isFinite(retryAfter) && retryAfter > 0) {
+    err.headers = { 'Retry-After': String(Math.max(1, Math.ceil(retryAfter))) }
+  }
+  return err
 }

@@ -30,6 +30,7 @@ import { cragV2PackageRoot, materializeResolvedKernel } from '../../src/lib/vm/w
 import { writeKernelConfig } from '../../src/lib/transport/rust-kernel-supervisor.mjs'
 import {
   activateFixture,
+  fixtureAuthority,
   issueFixtureCode,
   issueHostEntitlement,
   issueSlotPermit,
@@ -673,6 +674,137 @@ test('a pinned CRAG install verifies runtime admission before authorizing, stopp
   assert.equal(result.ok, true, JSON.stringify(result))
   assert.deepEqual(events, ['verify', 'admit', 'verify', 'bind', 'verify', 'stop', 'health', 'release'])
 })
+
+for (const [label, reissue, expected] of [
+  ['an admin-confirmed reissue reaches authorizeInstall', true, true],
+  ['a plain install does not ask for a legacy reissue', undefined, false],
+]) {
+  test(`${label} (#1263)`, async (t) => {
+    const { root, vm: _vm } = fixture(t)
+    let seen = 'never-called'
+    let authorized = false
+    const life = lifecycle(root)
+    const result = await installKernelTargets({
+      projectRoot: root,
+      targets: [{ ...target()[0], expected_tag: 'v1.4.104', ...(reissue === undefined ? {} : { reissue }) }],
+      routing: {},
+      cragSubscription: {
+        // The allowLegacyReissue branches themselves are covered in
+        // crag-subscription.test.mjs; this layer only has to pass the flag on.
+        authorizeInstall(desired, options) {
+          seen = options?.allowLegacyReissue
+          activateFixture(root, desired)
+          authorized = true
+        },
+      },
+      ops: {
+        ...life.ops,
+        describeKernelCatalog: () => [{ id: 'crag', ready: true, release_tag: 'v1.4.104' }],
+        checkCragLicense: () => (authorized ? { ok: true } : { ok: false, code: 'license_required' }),
+      },
+    })
+    assert.equal(result.ok, true, JSON.stringify(result))
+    // Compare the opt-in itself, not whether it arrived as false or undefined.
+    assert.equal(seen === true, expected)
+  })
+}
+
+for (const partialInstall of [false, true]) {
+  test(`explicit pinned reissue replaces a mismatched signed grant before stopping (${partialInstall ? 'partial tree' : 'no installed tree'})`, async (t) => {
+    const { root, vm, home } = fixture(t)
+    const old = activateFixture(root, vm)
+    const registration = path.join(cragLicenseDirectory(root, vm), 'registration.code')
+    const oldGrant = fs.readFileSync(registration)
+    const identity = fs.readFileSync(path.join(cragLicenseDirectory(root, vm), 'device.json'))
+    if (partialInstall) {
+      fs.mkdirSync(path.join(home, '.kin', 'crag-v2', 'claude-code-2.1.321'), { recursive: true })
+      assert.equal(getCragLicense(root, vm).license.code, 'license_unconfigured')
+    }
+    fixtureAuthority(root).payloadKey = randomBytes(32)
+    seedEncryptedPackage(root)
+    assert.equal(getCragLicense(root, vm, { preferInstalled: false }).license.code, 'license_payload_key_mismatch')
+    const events = []
+    const life = lifecycle(root, {
+      stopSlot() {
+        events.push('stop')
+        assert.equal(getCragLicense(root, vm, { preferInstalled: false }).license.valid, true)
+        return { ok: true }
+      },
+    })
+    const result = await installKernelTargets({
+      projectRoot: root,
+      targets: [{ ...target()[0], expected_tag: 'v1.4.104', reissue: true }],
+      cragSubscription: {
+        authorizeInstall(desired, options) {
+          assert.equal(desired.id, vm.id)
+          assert.equal(options.allowLegacyReissue, true)
+          events.push('authorize')
+          // Simulate the issuer returning a signature for this exact candidate;
+          // the installer must verify it before stopping the old runtime.
+          fs.writeFileSync(registration, issueFixtureCode(root, old.machine_code).code)
+        },
+      },
+      ops: {
+        ...life.ops,
+        describeKernelCatalog: () => [{ id: 'crag', ready: true, release_tag: 'v1.4.104' }],
+      },
+    })
+    assert.equal(result.ok, true, JSON.stringify(result))
+    assert.deepEqual(events, ['authorize', 'stop'])
+    assert.notDeepEqual(fs.readFileSync(registration), oldGrant)
+    assert.deepEqual(fs.readFileSync(path.join(cragLicenseDirectory(root, vm), 'device.json')), identity)
+    assert.equal(getCragLicense(root, getVm(root, vm.id)).license.valid, true)
+    assert.equal(getVm(root, vm.id).dataplane, 'crag')
+  })
+}
+
+for (const scenario of ['no-reissue', 'no-pin', 'no-authorizer', 'issuer-unavailable', 'permit-not-replaced']) {
+  test(`payload migration rejects ${scenario} before stopping and preserves the old grant`, async (t) => {
+    const { root, vm } = fixture(t)
+    activateFixture(root, vm)
+    fixtureAuthority(root).payloadKey = randomBytes(32)
+    seedEncryptedPackage(root)
+    const registration = path.join(cragLicenseDirectory(root, vm), 'registration.code')
+    const before = fs.readFileSync(registration)
+    let authorizations = 0
+    const result = await installKernelTargets({
+      projectRoot: root,
+      targets: [
+        {
+          ...target()[0],
+          ...(scenario !== 'no-pin' && { expected_tag: 'v1.4.104' }),
+          ...(scenario !== 'no-reissue' && { reissue: true }),
+        },
+      ],
+      ...(scenario !== 'no-authorizer' && {
+        cragSubscription: {
+          authorizeInstall() {
+            authorizations++
+            if (scenario === 'issuer-unavailable') {
+              throw Object.assign(new Error('issuer unavailable'), { code: 'crag_subscription_authority_unavailable' })
+            }
+          },
+        },
+      }),
+      ops: {
+        describeKernelCatalog: () => [{ id: 'crag', ready: true, release_tag: 'v1.4.104' }],
+        stopSlot: () => assert.fail('unconfirmed migration must not stop the slot'),
+      },
+    })
+    assert.equal(result.ok, false)
+    assert.equal(result.items[0].stopped, false)
+    assert.equal(authorizations, ['issuer-unavailable', 'permit-not-replaced'].includes(scenario) ? 1 : 0)
+    assert.equal(
+      result.items[0].code,
+      scenario === 'issuer-unavailable'
+        ? 'crag_subscription_authority_unavailable'
+        : 'crag_subscription_migration_required',
+    )
+    assert.deepEqual(fs.readFileSync(registration), before)
+    assert.equal(getVm(root, vm.id).status, 'running')
+    assert.equal(getVm(root, vm.id).dataplane, 'wrap')
+  })
+}
 
 for (const node_id of [undefined, 'remote-kvm']) {
   test(`a confirmed ${node_id ? 'remote' : 'local'} KVM reinstall verifies a signed host permit before stopping`, async (t) => {
@@ -1551,4 +1683,78 @@ test('a start failure without runtime detail still reports the generic phase', a
   assert.equal(result.items[0].code, 'kernel_start_failed')
   assert.equal(result.items[0].error, '内核重启或健康检查失败')
   assert.equal(getVm(root, vm.id).kernel_operation.failure.reason, null)
+})
+
+test('CRAG install preflight rejects a non-amd64 slot with crag_v2_arch_mismatch before stopping', async (t) => {
+  const { root, vm } = fixture(t)
+  fs.rmSync(path.join(root, 'share/crag/kernels/v2/arm64'), { recursive: true, force: true })
+  if (!fs.existsSync(path.join(root, 'share/crag/kernels/v2/amd64/manifest.json'))) {
+    seedEncryptedPackage(root, { arch: 'amd64' })
+  }
+  const armVmFile = path.join(root, 'vms', `${vm.id}.json`)
+  const armRecord = { ...JSON.parse(fs.readFileSync(armVmFile, 'utf8')), runtime: { type: 'docker', arch: 'arm64' } }
+  fs.writeFileSync(armVmFile, JSON.stringify(armRecord))
+  const before = fs.readFileSync(armVmFile)
+  const result = await installKernelTargets({
+    projectRoot: root,
+    targets: target('crag'),
+    ops: {
+      describeKernelCatalog: undefined,
+      stopSlot() {
+        assert.fail('arch mismatch preflight must not stop the slot')
+      },
+    },
+  })
+  assert.equal(result.ok, false)
+  assert.equal(result.items[0].code, 'crag_v2_arch_mismatch')
+  assert.equal(result.items[0].stopped, false)
+  assert.deepEqual(fs.readFileSync(armVmFile), before)
+})
+
+test('reinstalling CRAG preserves native telemetry settings when telemetry_disabled is false or true', async (t) => {
+  const { root, vm, home } = fixture(t, {
+    dataplane: 'crag',
+    crag_kernel_version: 'v2',
+    seed_policy: { telemetry_disabled: false, claude_setting: 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1' },
+  })
+  activateFixture(root, vm)
+  const settingsFile = path.join(home, '.claude', 'settings.json')
+  fs.writeFileSync(
+    settingsFile,
+    JSON.stringify({
+      env: {
+        CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+        DISABLE_TELEMETRY: '1',
+        CLAUDE_CODE_DISABLE_TELEMETRY: '1',
+        CUSTOM: 'keep-across-reinstall',
+      },
+    }),
+  )
+  const seenOpts = []
+  const life = lifecycle(root, {
+    initializeSlotSeedFiles(project, candidate, _host, opts) {
+      seenOpts.push(opts)
+      return initializeSlotSeedFiles(project, candidate, slotHost({ ...candidate, node_id: null }), opts)
+    },
+  })
+  const onResult = await installKernelTargets({ projectRoot: root, targets: target('crag'), ops: life.ops })
+  assert.equal(onResult.ok, true, JSON.stringify(onResult))
+  assert.equal(seenOpts[0]?.cragNativeTelemetry, true)
+  const onSettings = JSON.parse(fs.readFileSync(settingsFile, 'utf8'))
+  assert.equal(onSettings.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, undefined)
+  assert.equal(onSettings.env.DISABLE_TELEMETRY, undefined)
+  assert.equal(onSettings.env.CLAUDE_CODE_DISABLE_TELEMETRY, undefined)
+  assert.equal(onSettings.env.DO_NOT_TRACK, undefined)
+  assert.equal(onSettings.env.CUSTOM, 'keep-across-reinstall')
+
+  // When telemetry_disabled is true, reinstalling CRAG must write CLAUDE_CODE_DISABLE_TELEMETRY='1'.
+  const updated = getVm(root, vm.id)
+  updated.seed_policy = { ...updated.seed_policy, telemetry_disabled: true }
+  fs.writeFileSync(path.join(root, 'vms', `${vm.id}.json`), JSON.stringify(updated))
+  const offResult = await installKernelTargets({ projectRoot: root, targets: target('crag'), ops: life.ops })
+  assert.equal(offResult.ok, true, JSON.stringify(offResult))
+  const offSettings = JSON.parse(fs.readFileSync(settingsFile, 'utf8'))
+  assert.equal(offSettings.env.DISABLE_TELEMETRY, '1')
+  assert.equal(offSettings.env.CLAUDE_CODE_DISABLE_TELEMETRY, '1')
+  assert.equal(offSettings.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, undefined)
 })

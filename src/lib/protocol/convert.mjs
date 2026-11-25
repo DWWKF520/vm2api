@@ -22,6 +22,7 @@ import {
 } from './model-policy.mjs'
 import { inboundHasOpenAIToolShape } from '../identity/crs-persona.mjs'
 import { openaiReasoningToClaudeThinking, claudeThinkingToOpenAIReasoning } from './thinking.mjs'
+import { firstNonEmptyEffort, isEmptyEffortValue } from './log-fields.mjs'
 import { openaiContentToClaudeContent, openaiImagePartToClaude } from './images.mjs'
 import { remapCodexTools } from './codex-tools.mjs'
 import { ensureOutputConfigSchema } from './request-rectifier.mjs'
@@ -280,7 +281,7 @@ function withUpstreamStream(claude) {
 
 /**
  * Downstream SSE only when the caller asked for it.
- * Anthropic / OpenAI default: omitted `stream` is JSON. NewAPI health probes
+ * Anthropic / OpenAI default: omitted `stream` is JSON. Some health probes
  * omit the field (Go omitempty) and then json.Unmarshal the body — SSE
  * (`event:…`) becomes `invalid character 'e' looking for beginning of value`.
  * An omitted `stream` streams only when Accept prefers SSE over JSON. Claude
@@ -743,7 +744,7 @@ function responsesToClaude(body, opts) {
   const input = body.input ?? body.messages
   const items = typeof input === 'string' ? [input] : input
   if (!Array.isArray(items) || !items.length) invalidResponses('input', 'must contain conversation history')
-  let requestedEffort = body.reasoning?.effort ?? body.reasoning_effort
+  let requestedEffort = firstNonEmptyEffort(body.reasoning?.effort, body.reasoning_effort)
   let replied = false
   for (const [index, raw] of items.entries()) {
     const param = `input[${index}]`
@@ -756,7 +757,7 @@ function responsesToClaude(body, opts) {
       continue
     }
     if (item.type === 'configuration_update') {
-      if (item.reasoning?.effort != null) requestedEffort = item.reasoning.effort
+      if (!isEmptyEffortValue(item.reasoning?.effort)) requestedEffort = item.reasoning.effort
       continue
     }
     if (item.type === 'additional_tools') {
@@ -857,7 +858,8 @@ function responsesToClaude(body, opts) {
     out.tool_choice = { ...(tc || { type: 'auto' }), disable_parallel_tool_use: true }
   }
   const caps = getCapabilities(out.model)
-  const effort = requestedEffort === 'minimal' ? 'low' : requestedEffort
+  const normalizedEffort = typeof requestedEffort === 'string' ? requestedEffort.trim() : requestedEffort
+  const effort = normalizedEffort === 'minimal' ? 'low' : normalizedEffort
   if (effort != null && !['none', 'off', 'low', 'medium', 'high', 'xhigh', 'max'].includes(effort)) {
     invalidResponses('reasoning.effort', 'unsupported reasoning effort')
   }
@@ -883,6 +885,10 @@ function responsesToClaude(body, opts) {
     if (body[key] == null) continue
     if (typeof body[key] !== 'number' || !(body[key] >= 0 && body[key] <= 1))
       invalidResponses(key, 'must be between 0 and 1 for Claude')
+    // `between_tools` above is ours, not the caller's: effort `off` asked for no
+    // reasoning at all. Upstream still rejects non-default sampling under it, so
+    // the value is dropped silently instead of blaming the caller for our shape.
+    if (out.thinking?.type === 'between_tools') continue
     if (['adaptive', 'enabled'].includes(out.thinking?.type)) {
       if (body[key] !== 1 && !(key === 'top_p' && body[key] === 0.99))
         invalidResponses(key, 'non-default sampling is not supported with Claude thinking')
@@ -930,8 +936,8 @@ export function fromClaudeToOpenAIChat(claude, requestedModel, vmId, mode = 'con
 }
 
 /**
- * Claude usage → OpenAI Chat usage with cache detail
- * (sub2api apicompat ChatTokenDetails counterpart: cached_tokens / cache_creation_tokens).
+ * Convert Claude usage to OpenAI Chat usage with cache details
+ * (`cached_tokens` / `cache_creation_tokens`).
  * Anthropic input is uncached; details are added to form inclusive prompt_tokens.
  * OpenAI-inclusive usage is passed through without adding cache again.
  * reasoning_tokens is a subset of completion_tokens and is never added to it.
@@ -1200,7 +1206,7 @@ export function applyClaudeSSELineToMessage(line, state) {
     } else if (evt.delta.type === 'thinking_delta') {
       block.thinking = (block.thinking || '') + (evt.delta.thinking || '')
     } else if (evt.delta.type === 'signature_delta' && evt.delta.signature) {
-      block.signature = evt.delta.signature
+      block.signature = (block.signature || '') + evt.delta.signature
     } else if (evt.delta.type === 'input_json_delta') {
       block._inputJson = (block._inputJson || '') + (evt.delta.partial_json || '')
     } else if (evt.delta.type === 'refusal_delta') {
@@ -1437,8 +1443,8 @@ export function claudeSSELineToResponsesEvents(line, state) {
       emit(`${refusal ? 'refusal' : 'output_text'}.delta`, { ...fields, content_index: 0, delta: text })
     } else if (delta?.type === 'thinking_delta') {
       block.thinking = (block.thinking || '') + (delta.thinking || '')
-    } else if (delta?.type === 'signature_delta') {
-      block.signature = delta.signature
+    } else if (delta?.type === 'signature_delta' && delta.signature) {
+      block.signature = (block.signature || '') + delta.signature
     }
   } else if (evt.type === 'content_block_stop') {
     const entry = state.blocks.get(evt.index)

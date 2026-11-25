@@ -33,8 +33,11 @@ import { meQueryOptions } from '@/features/auth/queries'
 import {
   GeminiStartupStatus,
   geminiInventoryOptions,
+  geminiPayloadIssue,
 } from '@/features/import/gemini-environments'
 import { usageQueryOptions } from '@/features/overview/queries'
+import { proxiesQueryOptions } from '@/features/proxies/queries'
+import { GeminiMaintenanceLink } from '@/features/settings/gemini-maintenance-link'
 import { planDeleteActiveVm } from '@/features/vm/active-vm'
 import { CreateVmDialog } from '@/features/vm/create-vm-dialog'
 import {
@@ -65,13 +68,14 @@ import {
   type VmKindFilter,
   type VmSortKey,
 } from '@/features/vm/vm-table'
+import { resetNotice } from './reset-start-copy'
 
 const SORT_CHIPS = [
   ['status', '状态'],
   ['name', '名称'],
   ['remain', '5H 剩余'],
-  ['today', '今日花费'],
-  ['cost7', '7D 费用'],
+  ['today', '今日花费 · 北京时间'],
+  ['cost7', '7 天窗口费用'],
   ['total', '总计费用'],
   ['cache', '缓存命中'],
 ] as const
@@ -124,6 +128,7 @@ export function VmListPage() {
   const vmsQ = useQuery(vmsListQueryOptions(5000))
   const isAdmin = me.data?.role === 'admin'
   const gemini = useQuery({ ...geminiInventoryOptions(), enabled: isAdmin })
+  const proxies = useQuery({ ...proxiesQueryOptions(), enabled: isAdmin })
   usePoolSeatStream()
   const usage = useQuery({
     ...usageQueryOptions(5000),
@@ -173,8 +178,9 @@ export function VmListPage() {
         method: 'POST',
         body: JSON.stringify({ mode }),
       }),
-    onSuccess: async (_data, { mode }) => {
-      toast.success(mode === 'keep' ? '已保留原数据重建' : '已按新特征重建')
+    onSuccess: async (data, { mode }) => {
+      const notice = resetNotice(mode, undefined, data)
+      toast[notice.level](notice.message)
       setResetTarget(null)
       setResetInput('')
       await qc.invalidateQueries({ queryKey: vmsListQueryOptions().queryKey })
@@ -214,11 +220,17 @@ export function VmListPage() {
   })
   const vms: Vm[] = vmsQ.data?.items || []
   const geminiInventory = isAdmin ? gemini.data : undefined
+  const geminiNeedsMaintenance =
+    gemini.isError ||
+    (geminiInventory &&
+      (!geminiInventory.available ||
+        !!geminiPayloadIssue(geminiInventory) ||
+        !!geminiInventory.oauth_runtime_issue))
   const slots = geminiInventory?.available
     ? [
         ...vms,
         ...geminiInventory.environments.map((environment) =>
-          geminiSlot(environment, geminiInventory)
+          geminiSlot(environment, geminiInventory, proxies.data?.proxies)
         ),
       ]
     : vms
@@ -244,7 +256,7 @@ export function VmListPage() {
       fluid
       extra={
         poolQueue || canCreate ? (
-          <div className='flex items-center gap-3'>
+          <div className='flex flex-wrap items-center gap-3'>
             {poolQueue ? (
               <span
                 className={cn(
@@ -264,6 +276,9 @@ export function VmListPage() {
                 </Link>
               </Button>
             ) : null}
+            {isAdmin && kind !== 'gemini' && geminiNeedsMaintenance ? (
+              <GeminiMaintenanceLink />
+            ) : null}
             {canCreate ? (
               <Button onClick={() => setCreateOpen(true)}>创建</Button>
             ) : null}
@@ -276,7 +291,14 @@ export function VmListPage() {
         error={vmsQ.error}
         skeleton={<VmListSkeleton />}
       >
-        {kind === 'gemini' && geminiInventory ? (
+        {isAdmin && kind === 'gemini' && gemini.isError ? (
+          <div className='mb-3 space-y-1'>
+            <p role='alert' className='text-sm text-destructive'>
+              读取 Gemini 环境失败，可前往设置诊断宿主服务。
+            </p>
+            <GeminiMaintenanceLink />
+          </div>
+        ) : kind === 'gemini' && geminiInventory ? (
           <div className='mb-3'>
             <GeminiStartupStatus inventory={geminiInventory} />
           </div>
@@ -537,7 +559,11 @@ export function VmListPage() {
                   · {deleteTarget.id}
                 </span>
               </p>
-              <DeleteActiveVmHint target={deleteTarget} vms={vms} />
+              <DeleteActiveVmHint
+                target={deleteTarget}
+                vms={vms}
+                force={forceDelete && !!nodeGone}
+              />
             </>
           ) : (
             ''
