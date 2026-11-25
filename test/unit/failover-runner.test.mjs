@@ -808,337 +808,33 @@ function badGateway(message = 'net/http: timeout awaiting response headers') {
   }
 }
 
-test('signature error is repaired once on the same account when enabled', async () => {
+test('an upstream 400 stops after one hop with the upstream body intact', async () => {
   const scheduler = new Scheduler([candidate(1)])
   const runner = new FailoverRunner({ scheduler, config: { signature_repair: true } })
   let calls = 0
+  const upstream = {
+    type: 'error',
+    error: { type: 'invalid_request_error', message: 'thinking.signature: Field required' },
+  }
   const result = await runner.run({
-    requestId: 'req-4',
+    requestId: 'req-400-stop',
     canonicalBody: {
       model: 'claude-opus-test',
       thinking: { type: 'enabled' },
-      messages: [
-        {
-          role: 'assistant',
-          content: [
-            { type: 'thinking', thinking: 'x' },
-            { type: 'text', text: 'keep' },
-          ],
-        },
-      ],
-    },
-    model: 'claude-opus-test',
-    callAttempt: ({ body }) => {
-      calls++
-      if (calls === 1) {
-        return {
-          ok: false,
-          status: 400,
-          terminalState: 'rejected',
-          body: { error: { message: 'thinking.signature: Field required' } },
-        }
-      }
-      assert.equal(body.thinking, undefined)
-      assert.deepEqual(body.messages[0].content, [
-        { type: 'text', text: 'x' },
-        { type: 'text', text: 'keep' },
-      ])
-      return success('repaired')
-    },
-  })
-  assert.equal(result.ok, true)
-  assert.equal(result.attemptCount, 2)
-  assert.equal(calls, 2)
-})
-
-test('search history repair still runs when the rejected hop outlived the deadline', async () => {
-  const scheduler = new Scheduler([candidate(1)])
-  const runner = new FailoverRunner({ scheduler, config: { total_retry_deadline_ms: 20 } })
-  const bodies = []
-  const result = await runner.run({
-    requestId: 'req-search-slow-400',
-    canonicalBody: {
-      model: 'claude-opus-test',
-      messages: [
-        { role: 'user', content: 'find it' },
-        {
-          role: 'assistant',
-          content: [
-            { type: 'server_tool_use', id: 'srvtoolu_1', name: 'web_search', input: { query: 'mac mini' } },
-            {
-              type: 'web_search_tool_result',
-              tool_use_id: 'srvtoolu_1',
-              content: [{ type: 'web_search_result', title: 'T', url: 'https://a.example', encrypted_content: 'AAAA' }],
-            },
-            { type: 'text', text: 'found' },
-          ],
-        },
-        { role: 'user', content: 'go on' },
-      ],
-    },
-    model: 'claude-opus-test',
-    callAttempt: async ({ body }) => {
-      bodies.push(body)
-      if (bodies.length === 1) {
-        await new Promise((resolve) => setTimeout(resolve, 40))
-        return {
-          ok: false,
-          status: 400,
-          terminalState: 'rejected',
-          body: {
-            type: 'error',
-            error: {
-              type: 'invalid_request_error',
-              message: 'messages.1.content.0: Invalid `encrypted_content` in `search_result` block',
-            },
-          },
-        }
-      }
-      return success('repaired')
-    },
-  })
-  assert.equal(result.ok, true)
-  assert.equal(bodies.length, 2)
-  assert.equal(JSON.stringify(bodies[1]).includes('encrypted_content'), false)
-})
-
-function searchHistoryBody() {
-  return {
-    model: 'claude-opus-test',
-    messages: [
-      { role: 'user', content: 'find it' },
-      {
-        role: 'assistant',
-        content: [
-          { type: 'server_tool_use', id: 'srvtoolu_1', name: 'web_search', input: { query: 'release notes' } },
-          {
-            type: 'web_search_tool_result',
-            tool_use_id: 'srvtoolu_1',
-            content: [
-              { type: 'web_search_result', title: 'Release', url: 'https://a.example', encrypted_content: 'old' },
-            ],
-          },
-        ],
-      },
-      { role: 'user', content: 'summarize' },
-    ],
-  }
-}
-
-function rejectedSearch() {
-  return {
-    ok: false,
-    status: 400,
-    terminalState: 'rejected',
-    body: { error: { message: 'Invalid `encrypted_content` in `search_result` block' } },
-  }
-}
-
-test('confirmed search repair is reused for unchanged history on the next turn', async () => {
-  const runner = new FailoverRunner({ scheduler: new Scheduler([candidate(1)]) })
-  const history = searchHistoryBody()
-  let executions = 0
-  const execute = ({ body }) => {
-    executions++
-    if (JSON.stringify(body).includes('encrypted_content')) {
-      return rejectedSearch()
-    }
-    return success('release summary')
-  }
-  const args = { model: history.model, stickyKey: 'search-conversation', callAttempt: execute }
-  const first = await runner.run({ ...args, requestId: 'search-first', canonicalBody: history })
-  assert.equal(first.status, 200)
-  assert.equal(first.attemptCount, 2)
-  const beforeSecond = executions
-  const second = await runner.run({
-    ...args,
-    requestId: 'search-next',
-    canonicalBody: {
-      ...history,
-      messages: [
-        ...history.messages,
-        { role: 'assistant', content: 'release summary' },
-        { role: 'user', content: 'explain the changes' },
-      ],
-    },
-  })
-  assert.equal(second.status, 200)
-  assert.equal(executions - beforeSecond, 1, 'known rejected history must not make another failing upstream call')
-  assert.equal(second.attemptCount, 1)
-  assert.equal(history.messages[1].content[1].content[0].encrypted_content, 'old')
-})
-
-for (const changed of ['session', 'account', 'vm', 'model', 'credential', 'history', 'tools', 'new search']) {
-  test(`confirmed search repair does not rewrite a different ${changed}`, async () => {
-    const scheduler = new Scheduler([{ ...candidate(1), vm: { claude: { _token_version: 1 } } }])
-    const runner = new FailoverRunner({ scheduler })
-    const history = searchHistoryBody()
-    const args = { model: history.model, stickyKey: 'search-conversation', canonicalBody: history }
-    const first = await runner.run({
-      ...args,
-      requestId: 'learn-search',
-      callAttempt: ({ body }) => (JSON.stringify(body).includes('encrypted_content') ? rejectedSearch() : success()),
-    })
-    assert.equal(first.status, 200)
-    assert.equal(first.attemptCount, 2)
-    switch (changed) {
-      case 'session':
-        args.stickyKey = 'other-conversation'
-        break
-      case 'account':
-        scheduler.candidates[0].accountId = 'other-account'
-        break
-      case 'vm':
-        scheduler.candidates[0].vmId = 'other-vm'
-        break
-      case 'model':
-        args.model = history.model = 'claude-sonnet-test'
-        break
-      case 'credential':
-        scheduler.candidates[0].vm.claude._token_version = 2
-        break
-      case 'history':
-        history.messages[1].content[1].content[0].encrypted_content = 'new-ciphertext'
-        break
-      case 'tools':
-        history.tools = [{ name: 'extra', input_schema: { type: 'object' } }]
-        break
-      case 'new search':
-        history.messages.push(
-          { ...structuredClone(history.messages[1]), content: [{ type: 'search_result', encrypted_content: 'new' }] },
-          { role: 'user', content: 'continue' },
-        )
-        break
-    }
-    const result = await runner.run({
-      ...args,
-      requestId: 'fresh-search-contract',
-      callAttempt: ({ body }) => {
-        assert.deepEqual(body, history, 'a new execution context or search history must get its original opaque data')
-        return success('original history accepted')
-      },
-    })
-    assert.equal(result.status, 200)
-    assert.equal(result.attemptCount, 1)
-  })
-}
-
-test('failed search repair is not learned for the next turn', async () => {
-  const runner = new FailoverRunner({ scheduler: new Scheduler([candidate(1)]) })
-  const history = searchHistoryBody()
-  const args = { model: history.model, stickyKey: 'failed-search', canonicalBody: history }
-  const rejected = await runner.run({ ...args, requestId: 'failed-repair', callAttempt: rejectedSearch })
-  assert.equal(rejected.status, 400)
-  assert.equal(rejected.attemptCount, 2)
-  const accepted = await runner.run({
-    ...args,
-    requestId: 'next-after-failed-repair',
-    callAttempt: ({ body }) => {
-      assert.deepEqual(body, history)
-      return success('original accepted')
-    },
-  })
-  assert.equal(accepted.status, 200)
-  assert.equal(accepted.attemptCount, 1)
-})
-
-test('a confirmed search repair does not hide a later rejection or retry the same transformed body', async () => {
-  const runner = new FailoverRunner({ scheduler: new Scheduler([candidate(1)]) })
-  const history = searchHistoryBody()
-  const args = { model: history.model, stickyKey: 'changed-upstream', canonicalBody: history }
-  const learned = await runner.run({
-    ...args,
-    requestId: 'learned-search',
-    callAttempt: ({ body }) => (JSON.stringify(body).includes('encrypted_content') ? rejectedSearch() : success()),
-  })
-  assert.equal(learned.attemptCount, 2)
-  const rejected = await runner.run({ ...args, requestId: 'search-rejected-again', callAttempt: rejectedSearch })
-  assert.equal(rejected.status, 400)
-  assert.equal(rejected.attemptCount, 1)
-  const next = await runner.run({
-    ...args,
-    requestId: 'after-stale-search-repair',
-    callAttempt: ({ body }) => {
-      assert.deepEqual(body, history, 'a failed learned repair must be discarded')
-      return success('original accepted')
-    },
-  })
-  assert.equal(next.status, 200)
-})
-
-test('signature 400 is not repaired when signature_repair is off', async () => {
-  const scheduler = new Scheduler([{ ...candidate(1), vm: { family: 'codex', platform: 'openai' } }])
-  const runner = new FailoverRunner({ scheduler })
-  let calls = 0
-  const result = await runner.run({
-    requestId: 'req-sig-off',
-    canonicalBody: {
-      model: 'claude-opus-test',
-      thinking: { type: 'enabled' },
-      messages: [
-        {
-          role: 'assistant',
-          content: [
-            { type: 'thinking', thinking: 'x' },
-            { type: 'text', text: 'keep' },
-          ],
-        },
-      ],
+      messages: [{ role: 'assistant', content: [{ type: 'thinking', thinking: 'x' }, { type: 'text', text: 'keep' }] }],
     },
     model: 'claude-opus-test',
     callAttempt: () => {
       calls++
-      return {
-        ok: false,
-        status: 400,
-        terminalState: 'rejected',
-        body: { error: { message: 'thinking.signature: Field required' } },
-      }
+      return { ok: false, status: 400, terminalState: 'rejected', body: upstream }
     },
   })
-  assert.equal(result.ok, false)
-  assert.equal(result.status, 400)
   assert.equal(calls, 1)
-})
-
-test('cli-hop signature 400 is not repaired when signature_repair is off', async () => {
-  const scheduler = new Scheduler([
-    {
-      ...candidate(1),
-      vm: { inference_engine: 'rust' },
-    },
-  ])
-  const runner = new FailoverRunner({ scheduler })
-  let calls = 0
-  const result = await runner.run({
-    requestId: 'req-cli-hop-sig',
-    canonicalBody: {
-      model: 'claude-opus-test',
-      thinking: { type: 'enabled' },
-      messages: [
-        {
-          role: 'assistant',
-          content: [
-            { type: 'thinking', thinking: 'x' },
-            { type: 'text', text: 'keep' },
-          ],
-        },
-      ],
-    },
-    model: 'claude-opus-test',
-    callAttempt: () => {
-      calls++
-      return {
-        ok: false,
-        status: 400,
-        terminalState: 'rejected',
-        body: { error: { message: 'Invalid `signature` in `thinking` block' } },
-      }
-    },
-  })
-  assert.equal(result.ok, false)
   assert.equal(result.status, 400)
-  assert.equal(calls, 1)
+  assert.deepEqual(result.body, upstream)
+  assert.equal(result.policy?.action, 'stop')
+  assert.equal(result.policy?.reason, 'invalid_request')
+  assert.deepEqual(scheduler.cooldowns, [])
 })
 
 test('thinking-only hop moves to the next slot and returns the later text', async () => {
@@ -2469,10 +2165,11 @@ test('a slot that cannot refresh its credential hops and cools down', async () =
   assert.equal(scheduler.cooldowns[0].update.status, 'cooldown')
 })
 
-test('signature 400 on a hop that replayed foreign thinking is stripped and retried with the switch off', async () => {
+test('a signature 400 on replayed foreign thinking surfaces unchanged after one hop', async () => {
   const scheduler = new Scheduler([candidate(1)])
   const runner = new FailoverRunner({ scheduler })
-  const seen = []
+  let calls = 0
+  const upstream = { error: { message: 'messages.1.content.0: Invalid `signature` in `thinking` block' } }
   const result = await runner.run({
     requestId: 'req-foreign-sig',
     canonicalBody: {
@@ -2491,26 +2188,16 @@ test('signature 400 on a hop that replayed foreign thinking is stripped and retr
       ],
     },
     model: 'claude-opus-test',
-    applyAttempt: (body, _selected, extra) => {
-      seen.push(extra.repairs)
-      return { body, meta: { foreignThinking: true } }
-    },
-    callAttempt: ({ body }) => {
-      if (seen.length === 1) {
-        return {
-          ok: false,
-          status: 400,
-          terminalState: 'error',
-          body: { error: { message: 'messages.1.content.0: Invalid `signature` in `thinking` block' } },
-        }
-      }
-      assert.deepEqual(body.messages[1].content, [{ type: 'text', text: 'keep' }])
-      return success('stripped')
+    applyAttempt: (body) => ({ body, meta: { foreignThinking: true } }),
+    callAttempt: () => {
+      calls++
+      return { ok: false, status: 400, terminalState: 'error', body: upstream }
     },
   })
-  assert.equal(result.ok, true)
-  assert.equal(seen.length, 2)
-  assert.deepEqual(seen[1], [{ action: 'repair-and-retry', reason: 'signature_repairable' }])
+  assert.equal(calls, 1)
+  assert.equal(result.status, 400)
+  assert.deepEqual(result.body, upstream)
+  assert.equal(result.policy?.action, 'stop')
 })
 
 test('signature 400 without foreign thinking still surfaces with the switch off', async () => {

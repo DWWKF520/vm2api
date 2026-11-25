@@ -199,7 +199,7 @@ test('prepareCliHopBody applies display but leaves model policy and sampling to 
     context_management: { edits: [] },
     messages: [{ role: 'user', content: 'hello' }],
   })
-  assert.deepEqual(body.thinking, { type: 'adaptive', display: 'summarized' })
+  assert.deepEqual(body.thinking, { type: 'adaptive' })
   assert.equal(body.output_config, undefined)
   assert.deepEqual(body.context_management, { edits: [] })
   assert.equal(body.temperature, 0.2)
@@ -239,7 +239,7 @@ test('prepareCliHopBody strips unsigned dummy and short thinking history', () =>
       { role: 'user', content: 'again' },
     ],
   })
-  assert.deepEqual(body.thinking, { type: 'adaptive', display: 'summarized' })
+  assert.deepEqual(body.thinking, { type: 'adaptive' })
   assert.equal(body.temperature, undefined)
   assert.deepEqual(body.messages[1].content, [
     { type: 'thinking', thinking: 'keep-me', signature: 'sig_real_1234567890abcdef' },

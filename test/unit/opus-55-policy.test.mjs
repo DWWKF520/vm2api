@@ -20,7 +20,7 @@ test('seed Opus 5.5 uses the 2.1.280 id, medium effort, and 128k output', () => 
   assert.equal(model.params.max_tokens_default, 128000)
   assert.equal(model.params.max_tokens_cap, 128000)
   assert.equal(model.params.default_effort, 'medium')
-  assert.equal(model.params.on_enabled, 'convert_to_adaptive')
+  assert.equal(model.params.on_enabled, 'passthrough')
   assert.equal(model.betas.pass_context_1m, true)
   assert.deepEqual(model.aliases, [legacy])
   assert.equal(seed.aliases.opus, 'claude-opus-5')
@@ -43,7 +43,7 @@ test('a saved dotted Opus 5.5 row keeps administrator overrides on the hyphen id
   assert.equal(migrated.models[canonical].enabled, false)
   assert.equal(migrated.models[canonical].display_name, 'private 5.5')
   assert.equal(migrated.models[canonical].params.max_tokens_cap, 4096)
-  assert.equal(migrated.models[canonical].params.on_enabled, 'convert_to_adaptive')
+  assert.equal(migrated.models[canonical].params.on_enabled, 'passthrough')
   assert.equal(migrated.aliases['my-opus'], canonical)
   assert.equal(migrated.aliases[legacy], canonical)
 })
@@ -69,8 +69,7 @@ test('loading settings that predate Opus 5.5 appends the model without resetting
       model: legacy,
       thinking: { type: 'disabled', budget_tokens: 1000 },
     })
-    assert.deepEqual(thinking.thinking, { type: 'adaptive' })
-    assert.equal(thinking.thinking.budget_tokens, undefined)
+    assert.deepEqual(thinking.thinking, { type: 'disabled', budget_tokens: 1000 })
   } finally {
     closeDatabase()
     clearModelsCache()

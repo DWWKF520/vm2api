@@ -353,7 +353,7 @@ export function seedDefaultPolicy() {
       max_tokens_default: 128000,
       max_tokens_cap: 128000,
       on_adaptive: 'passthrough',
-      on_enabled: 'convert_to_adaptive',
+      on_enabled: 'passthrough',
       default_effort: 'medium',
     },
     aliases: [OPUS_55_LEGACY_ID],
@@ -931,71 +931,13 @@ export function clampEnabledThinkingBudget(body = {}) {
   return body
 }
 
-function adaptiveOnlyThinking(thinking) {
-  const display = thinking && typeof thinking === 'object' ? thinking.display : undefined
-  if (display != null && String(display).trim() !== '') return { type: 'adaptive', display }
-  return { type: 'adaptive' }
-}
-
 export function hasForcedToolChoice(body) {
   return ['tool', 'any'].includes(body?.tool_choice?.type)
 }
 
-export function requiredAdaptiveThinking(body) {
-  if (body.thinking != null && body.thinking.type !== 'disabled') return
-  if (hasForcedToolChoice(body) || getCapabilities(body.model).requires_adaptive !== true) return
-  return adaptiveOnlyThinking(body.thinking)
-}
-
+/** Thinking is caller-owned: neither an omitted nor an explicit value is rewritten locally. */
 export function normalizeThinkingByPolicy(body = {}) {
-  if (!loaded) loadModelPolicy()
-  if (!body || typeof body !== 'object') return body
-  if (policy.defaults.normalize_thinking === false) return body
-  const required = requiredAdaptiveThinking(body)
-  if (required) body.thinking = required
-  const thinking = body.thinking
-  if (!thinking || typeof thinking !== 'object') return body
-
-  const model = body.model || ''
-  const entry = getModelEntry(model)
-  const type = String(thinking.type || '').toLowerCase()
-  const params = entry.params || {}
-  const caps = entry.capabilities || {}
-  const adaptiveOnly = params.on_enabled === 'convert_to_adaptive'
-
-  if (adaptiveOnly && (type === 'disabled' || type === 'enabled' || type === 'adaptive')) {
-    body.thinking = adaptiveOnlyThinking(thinking)
-    return body
-  }
-
-  if (type === 'adaptive') {
-    const action = params.on_adaptive || (caps.supports_adaptive ? 'passthrough' : 'convert_to_enabled')
-    if (action === 'strip') {
-      delete body.thinking
-      return body
-    }
-    if (action === 'convert_to_enabled') {
-      const explicitBudget = Number(thinking.budget_tokens)
-      const fallback = params.thinking_fallback_budget || policy.defaults.thinking_fallback_budget || 4096
-      const budget =
-        Number.isFinite(explicitBudget) && explicitBudget > 0
-          ? explicitBudget
-          : resolvePlatformThinkingBudget(body, fallback)
-      body.thinking = { type: 'enabled', budget_tokens: budget }
-      return clampEnabledThinkingBudget(body)
-    }
-  }
-
-  if (type === 'enabled') {
-    // OAuth: keep thinking.enabled. convert_to_adaptive is ignored.
-    const action = params.on_enabled || 'passthrough'
-    if (action === 'strip') {
-      delete body.thinking
-      return body
-    }
-  }
-
-  return clampEnabledThinkingBudget(body)
+  return body
 }
 
 export function isOpus55Model(model = '') {
@@ -1016,28 +958,9 @@ export function isHaiku55Model(model = '') {
   return /^claude-haiku-5(?:-5|\.5)(?=-|$)/i.test(bare || '')
 }
 
-function haiku55EffortRequiresThinking(body) {
-  const topLevel = String(body.output_config?.effort ?? '')
-    .trim()
-    .toLowerCase()
-  return [topLevel, reasoningEffortOf(body)].some((effort) => effort === 'xhigh' || effort === 'max')
-}
-
-function applyHaiku55Thinking(body) {
-  if (!body.thinking || typeof body.thinking !== 'object') return body
-  const type = String(body.thinking.type || '').toLowerCase()
-  const disabledBlocked = type === 'disabled' && haiku55EffortRequiresThinking(body)
-  if (type === 'enabled' || body.thinking.budget_tokens != null || disabledBlocked) {
-    body.thinking = adaptiveOnlyThinking(body.thinking)
-  }
-  return body
-}
-
 /**
- * Opus 5.5 and Sonnet 5.5 reject forced tool choice and legacy thinking.
- * Preserve tool choice and strictness; incompatible caller contracts are
- * rejected at ingress. Computer migration is Opus-only.
- * The patched CLI forwards caller fields, so this has to happen before the hop.
+ * Canonical ids and Opus-only computer-tool migration. Thinking, tool_choice
+ * and sampling are caller-owned and left for the upstream to judge.
  */
 export function applyModelRequestRules(body = {}) {
   if (!body || typeof body !== 'object') return body
@@ -1045,17 +968,11 @@ export function applyModelRequestRules(body = {}) {
   const canonical = resolvePolicyModelId(body.model)
   if (isHaiku55Model(body.model) || canonical === HAIKU_55_ID) {
     if (canonical === HAIKU_55_ID) body.model = canonical
-    return applyHaiku55Thinking(body)
+    return body
   }
   const opus55 = isOpus55Model(body.model)
   if (!opus55 && canonical !== SONNET_55_ID) return body
   if (canonical === OPUS_55_ID || canonical === SONNET_55_ID) body.model = canonical
-  if (body.thinking && typeof body.thinking === 'object') {
-    const type = String(body.thinking.type || '').toLowerCase()
-    if (type === 'disabled' || type === 'enabled' || body.thinking.budget_tokens != null) {
-      body.thinking = adaptiveOnlyThinking(body.thinking)
-    }
-  }
   if (opus55 && Array.isArray(body.tools)) {
     body.tools = body.tools.map((tool) => {
       if (!tool || typeof tool !== 'object') return tool
@@ -1259,19 +1176,4 @@ export function validateToolChoice(body = {}) {
   if (choice.type !== 'none' && tools.length === 0) invalid('tool_choice requires a non-empty tools list.')
   if (choice.type === 'tool' && (!choice.name || !tools.some((tool) => tool?.name === choice.name)))
     invalid('tool_choice.name must identify a supplied tool.')
-  if (!hasForcedToolChoice(body)) return
-  const entry = getModelEntry(body.model)
-  if (entry.capabilities?.requires_adaptive === true)
-    invalid(
-      'This model requires adaptive thinking and does not support forced tool_choice. Choose a model that supports disabled thinking.',
-      'tool_choice_incompatible',
-    )
-  if (['enabled', 'adaptive'].includes(body.thinking?.type))
-    invalid('Forced tool_choice cannot be combined with enabled or adaptive thinking.', 'tool_choice_incompatible')
-  if (entry.id === HAIKU_55_ID || isHaiku55Model(body.model)) {
-    if (haiku55EffortRequiresThinking(body))
-      invalid('Forced tool_choice on Haiku 5.5 requires effort of high or lower.', 'tool_choice_incompatible')
-    if (body.thinking?.budget_tokens != null)
-      invalid('Forced tool_choice on Haiku 5.5 cannot include a thinking budget.', 'tool_choice_incompatible')
-  }
 }

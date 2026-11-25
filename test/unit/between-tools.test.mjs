@@ -135,17 +135,10 @@ test('between_tools rejects incompatible injected effort without changing saved 
   }
 })
 
-test('between_tools keeps the Sonnet 5.5 forced-tool restriction', () => {
+test('between_tools with forced tool choice reaches upstream on Sonnet 5.5', () => {
   const input = {
     ...classifierFixture({ model: 'claude-sonnet-5-5', format: 'tool' }),
     thinking: { type: 'between_tools' },
   }
-  assert.throws(
-    () => prepareClassifierBody(input),
-    (e) => e.status === 400 && e.body.error.code === 'classifier_model_incompatible',
-  )
-  assert.throws(
-    () => validateToolChoice(input),
-    (e) => e.status === 400 && e.body.error.code === 'tool_choice_incompatible',
-  )
+  assert.doesNotThrow(() => validateToolChoice(input))
 })

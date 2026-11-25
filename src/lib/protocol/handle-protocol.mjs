@@ -118,7 +118,6 @@ import {
   resolveCragPrintPersona,
   trackCallerSystemBlock,
 } from './crag-print-prompt.mjs'
-import { repairAnthropicRequest } from '../pool/upstream-error-policy.mjs'
 import { profileForPreset } from '../identity/official-profiles.mjs'
 import { loadVmIdentity, OFFICIAL_CLI_VERSION } from '../identity/vm-identity.mjs'
 import {
@@ -401,7 +400,26 @@ export function createHandleProtocol(deps) {
     }
   }
 
+  /**
+   * The gateway forwarded caller parameters unchanged, so the upstream's own
+   * 400 is the authoritative answer: relay its body verbatim instead of
+   * rebuilding it into a gateway error shape.
+   */
+  function upstream400Body(result) {
+    if (result?.status !== 400) return null
+    const body = result.body
+    if (!body || typeof body !== 'object' || !body.error) return null
+    if (result.policy?.reason && result.policy.reason !== 'invalid_request') return null
+    return body
+  }
+
   function mapProtocolClientError(result, logBag, fallbackCode) {
+    const passthrough400 = upstream400Body(result)
+    if (passthrough400) {
+      logBag.error_code = passthrough400.error.code || 'invalid_request'
+      logBag.error_message = passthrough400.error.message || null
+      return { status: 400, body: passthrough400 }
+    }
     const opaqueCrag429 = result?.policy?.reason === 'crag_opaque_429'
     const originalCode = opaqueCrag429 ? result.policy.reason : result?.body?.error?.code || fallbackCode
     const originalMessage = result?.body?.error?.message || null
@@ -620,7 +638,6 @@ export function createHandleProtocol(deps) {
     cragPrint = false,
     preparedHop = null,
     callerCwd = null,
-    repaired = false,
     requestContext = null,
     routing = {},
     noGoFallback = false,
@@ -648,7 +665,6 @@ export function createHandleProtocol(deps) {
       cragPrint,
       preparedHop,
       callerCwd,
-      repaired,
       requestContext,
       slotWaitMs: candidate.slotWaitMs,
       slotWaitDeadlineMs: candidate.slotWaitDeadlineMs,
@@ -2161,18 +2177,10 @@ export function createHandleProtocol(deps) {
             // A mid-write routing file keeps the in-memory snapshot for this request.
           }
           const entrypointNow = ccEntrypointFromRouting(routingNow)
-          const repaired = extra.repaired === true
-          // An upstream that refused the sampling fields themselves gets a retry
-          // with none of them; the assembly rebuilds from caller input after the
-          // repairs replay, so the decision has to ride along to it.
-          const dropSampling = (extra.repairs || []).some((policy) => policy?.reason === 'sampling_repairable')
+          const dropSampling = false
           const preserveThinkingBlocks =
-            !repaired &&
-            routingNow?.failover?.signature_repair !== true &&
-            (!keptAccount || keptAccount === selected.accountId)
-          // cli-node receives the cleaned body after this boundary. Keep every
-          // thinking block on the first hop and only let a repaired retry strip it.
-          const preserveCliHopThinkingBlocks = !repaired
+            routingNow?.failover?.signature_repair !== true && (!keptAccount || keptAccount === selected.accountId)
+          const preserveCliHopThinkingBlocks = true
           const cliHop = resolveOfficialCcInference(selected.vm, routingNow) === 'cli-hop'
           const resolvedPersona = resolveSlotPersonaPreset(selected.vm, routingNow)
           const preserveCallerEnvironment = !presetFlagEnabled(
@@ -2203,7 +2211,7 @@ export function createHandleProtocol(deps) {
               const caps = preparedHop.ready.health?.capabilities
               const preserveToolNames = deferToolNameRewrite && caps?.includes('generation_controls_v3')
               const cragInput = cragRelocated || (hasCragSystem ? { ...personaIn, system: cragSystem } : personaIn)
-              const reuseHistory = !officialPassthrough && !repaired && !extra.repairs?.length
+              const reuseHistory = !officialPassthrough
               const reuseIngress =
                 reuseHistory &&
                 preserveToolNames &&
@@ -2258,7 +2266,6 @@ export function createHandleProtocol(deps) {
                   },
                 }
               }
-              for (const policy of extra.repairs || []) source = repairAnthropicRequest(source, policy)
               hopBody = prepareCragPrintBody(source, {
                 preset: cragPersona,
                 officialPassthrough,
@@ -2325,7 +2332,7 @@ export function createHandleProtocol(deps) {
                   requestContext,
                   // thinking was dropped for this hop: skip ensureOfficialPrintThinking, which
                   // would otherwise re-add adaptive thinking to a body whose loop lost its blocks.
-                  repaired: repaired || cragOwned.thinkingOff === true,
+                  repaired: cragOwned.thinkingOff === true,
                   dropSampling,
                 },
               }
@@ -2347,11 +2354,10 @@ export function createHandleProtocol(deps) {
               })
               // The re-render starts from the raw caller body; re-apply this account's thinking ownership to it.
               if (ownerFilterOn) hopBody = filterThinkingForAccount(hopBody, selected.accountId, thinkingOwnerStore).body
-              for (const policy of extra.repairs || []) hopBody = repairAnthropicRequest(hopBody, policy)
             }
             hopBody = prepareCliHopBody(hopBody, {
               stream: upstreamStream,
-              repaired,
+              repaired: false,
               cacheTtl: requestedCacheTtl,
               requestContext,
               preserveSystem: false,
@@ -2433,7 +2439,7 @@ export function createHandleProtocol(deps) {
                 preparedHop,
                 transportRouting,
                 requestContext,
-                repaired,
+                repaired: false,
                 dropSampling,
               },
             }
@@ -2462,7 +2468,6 @@ export function createHandleProtocol(deps) {
               requestedCacheTtl,
             )
             hopBody = officialMessagesBody(rewritten)
-            for (const policy of extra.repairs || []) hopBody = repairAnthropicRequest(hopBody, policy)
             personaHideTokens = personaHideForUnofficial(personaIn, rewritten, {
               officialClient: false,
               mode: configuredMode,
@@ -2527,7 +2532,7 @@ export function createHandleProtocol(deps) {
             meta: {
               toolNames: composeToolNames(inboundToolReverse, prepared.toolNames),
               sessionId: attemptSessionId,
-              repaired,
+              repaired: false,
               dropSampling,
             },
           }
@@ -2550,7 +2555,7 @@ export function createHandleProtocol(deps) {
               cragPrint: attemptMeta?.cragPrint === true,
               callerCwd: attemptMeta?.callerCwd,
               preparedHop: attemptMeta?.preparedHop,
-              repaired: attemptMeta?.repaired === true,
+              repaired: false,
               dropSampling: attemptMeta?.dropSampling === true,
               requestContext: attemptMeta?.requestContext || requestContext,
               want1m,
@@ -2595,7 +2600,7 @@ export function createHandleProtocol(deps) {
               cragPrint: attemptMeta?.cragPrint === true,
               callerCwd: attemptMeta?.callerCwd,
               preparedHop: attemptMeta?.preparedHop,
-              repaired: attemptMeta?.repaired === true,
+              repaired: false,
               dropSampling: attemptMeta?.dropSampling === true,
               requestContext: attemptMeta?.requestContext || requestContext,
               body,
