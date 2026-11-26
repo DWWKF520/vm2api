@@ -31,6 +31,35 @@ const { values: opts } = parseArgs({
 const manifest = JSON.parse(fs.readFileSync(opts.manifest, 'utf8'))
 const sha256 = (buf) => crypto.createHash('sha256').update(buf).digest('hex')
 
+// Local replacements for pinned assets, so a patched build ships with the payload
+// instead of being overwritten by the stock one on every fetch.
+//
+//   VM2API_LOCAL_ASSETS="cli-node=/srv/build/cli-node,kin-kernel=/srv/build/kk"
+//
+// or simply drop files named after the asset into deploy/local/ (gitignored).
+// An overridden asset is used as-is and skips the manifest hash comparison.
+const LOCAL_DIR = path.join(root, 'deploy', 'local')
+const localAssets = new Map()
+for (const pair of String(process.env.VM2API_LOCAL_ASSETS || '').split(',')) {
+  const i = pair.indexOf('=')
+  if (i > 0) localAssets.set(pair.slice(0, i).trim(), pair.slice(i + 1).trim())
+}
+for (const file of manifest.files) {
+  if (localAssets.has(file.asset)) continue
+  const candidate = path.join(LOCAL_DIR, file.asset)
+  if (fs.existsSync(candidate)) localAssets.set(file.asset, candidate)
+}
+
+function localOverride(file) {
+  const source = localAssets.get(file.asset)
+  if (!source) return null
+  try {
+    return fs.readFileSync(source)
+  } catch (error) {
+    throw new Error(`local asset ${file.asset} (${source}): ${error.message}`)
+  }
+}
+
 function readLocal(file) {
   try {
     return fs.readFileSync(path.join(opts.dest, file.path))
@@ -45,6 +74,12 @@ function matches(buf, file) {
 }
 
 if (opts.pin) {
+  // Pinning a local override would publish a patched build as the stock asset.
+  const overridden = manifest.files.filter((file) => localOverride(file)).map((file) => file.asset)
+  if (overridden.length) {
+    console.error(`refusing to pin: ${overridden.join(', ')} come from local overrides, not the pinned release`)
+    process.exit(2)
+  }
   for (const file of manifest.files) {
     const buf = readLocal(file)
     if (buf === null) throw new Error(`${file.path} is missing; cannot pin`)
@@ -58,8 +93,13 @@ if (opts.pin) {
   fs.mkdirSync(opts.stage, { recursive: true })
   const staged = new Map()
   for (const file of manifest.files) {
-    const buf = readLocal(file)
-    if (!matches(buf, file)) throw new Error(`${file.path} does not match the manifest; run --pin first`)
+    const buf = localOverride(file) ?? readLocal(file)
+    if (!buf) throw new Error(`${file.path} is missing`)
+    if (localOverride(file)) {
+      console.error(`warning: staging local ${file.asset} (sha256 ${sha256(buf)}), not the pinned build`)
+    } else if (!matches(buf, file)) {
+      throw new Error(`${file.path} does not match the manifest; run --pin first`)
+    }
     // One asset may back several paths (bin/kin-kernel = share/wrap-cli/kin-kernel.bin).
     if (staged.has(file.asset)) {
       if (staged.get(file.asset) !== file.sha256) throw new Error(`asset ${file.asset} maps to different files`)
@@ -70,7 +110,17 @@ if (opts.pin) {
   }
   console.log(`staged ${staged.size} assets in ${opts.stage}`)
 } else if (opts.check) {
-  const bad = manifest.files.filter((file) => !matches(readLocal(file), file)).map((file) => file.path)
+  const overridden = manifest.files.filter((file) => localOverride(file))
+  const bad = manifest.files
+    .filter((file) => !localOverride(file))
+    .filter((file) => !matches(readLocal(file), file))
+    .map((file) => file.path)
+  for (const file of overridden) {
+    const onDisk = readLocal(file)
+    const source = localOverride(file)
+    const state = onDisk && sha256(onDisk) === sha256(source) ? 'applied' : 'NOT applied'
+    console.log(`local ${file.asset}: ${state} (${sha256(source).slice(0, 12)}…)`)
+  }
   if (bad.length) {
     console.error(`payload mismatch (${manifest.release}): ${bad.join(', ')}`)
     process.exit(1)
@@ -84,6 +134,17 @@ if (opts.pin) {
   const downloads = new Map()
   for (const file of manifest.files) {
     const target = path.join(opts.dest, file.path)
+    const override = localOverride(file)
+    if (override) {
+      const onDisk = readLocal(file)
+      if (onDisk && sha256(onDisk) === sha256(override)) continue
+      fs.mkdirSync(path.dirname(target), { recursive: true })
+      const tmp = `${target}.local`
+      fs.writeFileSync(tmp, override, { mode: 0o755 })
+      fs.renameSync(tmp, target)
+      console.log(`local ${file.asset} -> ${file.path} (sha256 ${sha256(override)}, not the pinned build)`)
+      continue
+    }
     if (matches(readLocal(file), file)) continue
     const isCrag = file.path.startsWith('share/crag/') || file.path === 'dist/crag-v2-licensed-amd64.tar.gz'
     const release = isCrag ? manifest.crag_release || manifest.release : manifest.release
