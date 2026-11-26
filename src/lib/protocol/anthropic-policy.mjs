@@ -209,7 +209,10 @@ export function stripInvalidThinkingBlocks(body = {}, { preserveThinkingBlocks =
   if (!Array.isArray(body.messages)) return body
   const betweenTools = body.thinking?.type === 'between_tools'
   const keepSigned = thinkingModeEnabled(body) || betweenTools
-  const chainModel = !preserveThinkingBlocks && (betweenTools || signedThinkingModel(body.model))
+  // 5.5 accepts any non-dummy signature (it is not a checksum); older models
+  // still need the length gate, so the preserve path must pick per model.
+  const lenientSignature = signedThinkingModel(body.model)
+  const chainModel = !preserveThinkingBlocks && (betweenTools || lenientSignature)
   let changed = false
   let chainBroken = false
   const messages = body.messages.map((message) => {
@@ -233,7 +236,10 @@ export function stripInvalidThinkingBlocks(body = {}, { preserveThinkingBlocks =
         if ((keepSigned || preserveThinkingBlocks) && message.role === 'assistant') {
           // Omitted thinking keeps empty text; redacted thinking keeps encrypted data.
           if (preserveThinkingBlocks) {
-            if (type === 'redacted_thinking' || hasUsableThinkingSignature(block.signature)) {
+            const usable = lenientSignature
+              ? hasNonDummyThinkingSignature(block.signature)
+              : hasUsableThinkingSignature(block.signature)
+            if (type === 'redacted_thinking' || usable) {
               pushUniqueThinking(block)
             } else {
               changed = true
