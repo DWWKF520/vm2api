@@ -14,8 +14,9 @@ const serverSrc = [
   fs.readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../src/server.mjs'), 'utf8'),
 ].join('\n')
 
-test('signed-in buyers of every panel role can open CRAG subscriptions', () => {
-  for (const role of ['user', 'manager', 'super', 'admin']) assert.equal(canViewPage(role, 'crag-subscription'), true)
+test('CRAG subscriptions are open to the super administrator only', () => {
+  assert.equal(canViewPage('admin', 'crag-subscription'), true)
+  for (const role of ['user', 'manager', 'super']) assert.equal(canViewPage(role, 'crag-subscription'), false)
   assert.deepEqual(viewsForRole('manager'), [
     'vm',
     'import',
@@ -23,10 +24,15 @@ test('signed-in buyers of every panel role can open CRAG subscriptions', () => {
     'billing',
     'logs',
     'statistics',
-    'crag-subscription',
   ])
-  assert.deepEqual(viewsForRole('user'), ['vm', 'keys', 'billing', 'logs', 'statistics', 'crag-subscription'])
-  assert.deepEqual(viewsForRole('super'), ['overview', 'cluster', 'logs', 'statistics', 'vm', 'crag-subscription'])
+  assert.deepEqual(viewsForRole('user'), ['vm', 'keys', 'billing', 'logs', 'statistics'])
+  assert.deepEqual(viewsForRole('super'), ['overview', 'cluster', 'logs', 'statistics', 'vm'])
+  assert.equal(authorizePanelRoute('GET', '/api/panel/crag-subscription', 'user').ok, false)
+  assert.equal(authorizePanelRoute('GET', '/api/panel/crag-subscription', 'super').ok, false)
+  assert.equal(authorizePanelRoute('GET', '/api/panel/crag-subscription', 'manager').ok, false)
+  assert.equal(authorizePanelRoute('GET', '/api/panel/crag-shop/plans', 'user').ok, false)
+  assert.equal(authorizePanelRoute('POST', '/api/panel/crag-shop/orders', 'manager').ok, false)
+  assert.equal(authorizePanelRoute('GET', '/api/panel/crag-shop/plans', 'admin').ok, true)
   assert.equal(canViewPage('admin', 'statistics'), true)
   assert.equal(canViewPage('user', 'vm'), true)
   assert.equal(canViewPage('user', 'overview'), false)

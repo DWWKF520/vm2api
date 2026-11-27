@@ -32,10 +32,11 @@ export const PANEL_VIEWS = [
   'crag-subscription',
 ]
 
+// 订阅 CRAG（含 CRAG 商城）只对超级管理员开放：租户/普通管理员/运维都不再看到入口。
 const ROLE_VIEWS = {
-  user: ['vm', 'keys', 'billing', 'logs', 'statistics', 'crag-subscription'],
-  manager: ['vm', 'import', 'keys', 'billing', 'logs', 'statistics', 'crag-subscription'],
-  super: ['overview', 'cluster', 'logs', 'statistics', 'vm', 'crag-subscription'],
+  user: ['vm', 'keys', 'billing', 'logs', 'statistics'],
+  manager: ['vm', 'import', 'keys', 'billing', 'logs', 'statistics'],
+  super: ['overview', 'cluster', 'logs', 'statistics', 'vm'],
   admin: PANEL_VIEWS.slice(),
 }
 
@@ -285,9 +286,12 @@ export function authorizePanelRoute(method, path, role) {
   const m = String(method || 'GET').toUpperCase()
   const p = String(path || '')
 
+  // 订阅 CRAG 商城只对超级管理员开放；租户的免登录购买入口（/crag-shop/device）
+  // 不走这里，由 panel-routes 单独处理。
   const shopRoute = cragShopRoute(m, p)
-  if (shopRoute === 'apply-renewal') return { ok: false, role: r, code: 'forbidden', message: 'Forbidden' }
-  if (shopRoute) return { ok: true, role: r }
+  if (shopRoute) {
+    return { ok: false, role: r, code: 'forbidden', message: '只有超级管理员可以管理 CRAG 订阅' }
+  }
 
   if (/^\/api\/panel\/vms\/[^/]+\/migration(?:\/|$)/.test(p)) {
     return { ok: false, role: r, code: 'forbidden', message: '只有管理员可以迁移槽位' }

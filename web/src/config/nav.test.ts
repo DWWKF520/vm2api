@@ -44,14 +44,7 @@ const PANEL_VIEWS: ViewId[] = [
 ]
 const ROLE_VIEWS: Record<'admin' | 'super' | 'user', ViewId[]> = {
   admin: PANEL_VIEWS,
-  super: [
-    'overview',
-    'cluster',
-    'logs',
-    'statistics',
-    'vm',
-    'crag-subscription',
-  ],
+  super: ['overview', 'cluster', 'logs', 'statistics', 'vm'],
   user: [
     'vm',
     'proxies',
@@ -59,7 +52,6 @@ const ROLE_VIEWS: Record<'admin' | 'super' | 'user', ViewId[]> = {
     'billing',
     'logs',
     'statistics',
-    'crag-subscription',
   ],
 }
 
@@ -135,12 +127,11 @@ describe('pages each role can open', () => {
     expect(openPages(ROLE_VIEWS.admin)).toEqual(PAGE_PATHS)
   })
 
-  it('super opens monitoring, subscriptions and the VM pages', () => {
+  it('super opens monitoring and the VM pages', () => {
     expect(openPages(ROLE_VIEWS.super)).toEqual([
       '/',
       '/account',
       '/cluster',
-      '/crag-subscription',
       '/logs',
       '/overview',
       '/statistics',
@@ -154,7 +145,6 @@ describe('pages each role can open', () => {
       '/',
       '/account',
       '/billing',
-      '/crag-subscription',
       '/keys',
       '/logs',
       '/proxies',

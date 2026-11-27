@@ -148,8 +148,11 @@ test('shop ACL is limited to the buyer slice and session binding does not become
   assert.equal(buyerOwner({ ...PERSON, apiKeyKind: 'master' }), null)
   assert.equal(buyerOwner({ ...PERSON, apiKeyKind: 'managed' }), null)
   assert.equal(buyerOwner({ panelUser: 'alice', panelUserId: 'alice-id' }), null)
-  for (const role of ['user', 'super', 'admin']) {
-    assert.equal(authorizePanelRoute('POST', `${BASE}/orders/123/claim`, role).ok, true)
+  // 订阅 CRAG 商城只对超级管理员开放；其他角色连领取自己的订单都被拒。
+  assert.equal(authorizePanelRoute('POST', `${BASE}/orders/123/claim`, 'admin').ok, true)
+  for (const role of ['user', 'manager', 'super']) {
+    assert.equal(authorizePanelRoute('POST', `${BASE}/orders/123/claim`, role).ok, false)
+    assert.equal(authorizePanelRoute('GET', `${BASE}/plans`, role).ok, false)
   }
   assert.equal(authorizePanelRoute('POST', `${BASE}/refund`, 'user').ok, false)
   assert.equal(cragShopRoute('GET', `${BASE}/orders/123/claim`), null)

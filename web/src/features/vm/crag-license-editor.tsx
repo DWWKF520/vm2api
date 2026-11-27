@@ -1,6 +1,8 @@
 import { useId } from 'react'
+import { useQuery } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { VIEW_TITLES } from '@/config/nav'
+import { meQueryOptions } from '@/features/auth/queries'
 import type { CragLicenseResponse, CragLicenseStatus } from '@/types/panel-vm'
 import { toast } from 'sonner'
 import { isApiError } from '@/lib/api'
@@ -79,6 +81,9 @@ export function cragLicenseErrorMessage(error: unknown) {
 }
 
 export function CragShopLink() {
+  const me = useQuery(meQueryOptions())
+  // 订阅 CRAG 只对超级管理员开放，其他角色不显示入口。
+  if (me.data?.role !== 'admin') return null
   return (
     <Button variant='outline' size='sm' asChild>
       <Link to='/crag-subscription'>{VIEW_TITLES['crag-subscription']}</Link>
