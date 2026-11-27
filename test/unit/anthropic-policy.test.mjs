@@ -195,6 +195,103 @@ test('5.5 drops the whole signed chain after one invalid block', () => {
   )
 })
 
+test('a short caller signature is preserved only on signature-opaque models', () => {
+  const build = (model) => ({
+    model,
+    thinking: { type: 'adaptive' },
+    messages: [
+      {
+        role: 'assistant',
+        content: [
+          { type: 'thinking', thinking: 'draft', signature: 'abcd' },
+          { type: 'text', text: 'answer' },
+        ],
+      },
+    ],
+  })
+  const opaque = [
+    'claude-opus-5-5',
+    'claude-sonnet-5-5',
+    'claude-haiku-5-5',
+    'claude-fable-5',
+    'claude-fable-5-1',
+    'claude-fable-5-2',
+    'claude-mythos-5-2',
+  ]
+  const strict = ['claude-opus-5', 'claude-sonnet-5', 'claude-opus-4-8', 'claude-haiku-4-5']
+  for (const preserveThinkingBlocks of [true, false]) {
+    for (const model of opaque) {
+      const out = stripInvalidThinkingBlocks(build(model), { preserveThinkingBlocks })
+      assert.deepEqual(
+        out.messages[0].content,
+        [
+          { type: 'thinking', thinking: 'draft', signature: 'abcd' },
+          { type: 'text', text: 'answer' },
+        ],
+        `${model} preserve=${preserveThinkingBlocks}`,
+      )
+    }
+    for (const model of strict) {
+      const out = stripInvalidThinkingBlocks(build(model), { preserveThinkingBlocks })
+      assert.deepEqual(out.messages[0].content, [{ type: 'text', text: 'answer' }], `${model}`)
+    }
+  }
+  for (const signature of ['', 'skip_thought_signature_validator']) {
+    const out = stripInvalidThinkingBlocks(
+      {
+        ...build('claude-opus-5-5'),
+        messages: [{ role: 'assistant', content: [{ type: 'thinking', thinking: 'x', signature }] }],
+      },
+      { preserveThinkingBlocks: true },
+    )
+    const types = (out.messages || []).flatMap((m) => (Array.isArray(m.content) ? m.content.map((b) => b.type) : []))
+    assert.equal(types.includes('thinking'), false, `signature=${JSON.stringify(signature)}`)
+  }
+})
+
+test('redacted_thinking survives only on Claude 5.x', () => {
+  const build = (model) => ({
+    model,
+    thinking: { type: 'adaptive' },
+    messages: [
+      {
+        role: 'assistant',
+        content: [
+          { type: 'thinking', thinking: '', signature: 'sig_omitted_12345678901234567890' },
+          { type: 'redacted_thinking', data: 'encrypted' },
+          { type: 'text', text: 'answer' },
+        ],
+      },
+    ],
+  })
+  // Preserve path (first hop): any non-empty redacted block survives on 5.x.
+  for (const model of ['claude-opus-5', 'claude-opus-5-5', 'claude-fable-5-2', 'claude-mythos-5-2']) {
+    const out = stripInvalidThinkingBlocks(build(model), { preserveThinkingBlocks: true })
+    assert.deepEqual(
+      out.messages[0].content.map((b) => b.type),
+      ['thinking', 'redacted_thinking', 'text'],
+      `${model} preserve=true`,
+    )
+  }
+  const older = stripInvalidThinkingBlocks(build('claude-opus-4-8'), { preserveThinkingBlocks: true })
+  assert.deepEqual(older.messages[0].content.map((b) => b.type), ['thinking', 'text'], 'opus-4-8 preserve=true')
+
+  // Signed-chain path: redacted follows the model's chain rule, so it is kept
+  // only where the chain model accepts opaque signatures.
+  for (const model of ['claude-opus-5-5', 'claude-fable-5-2', 'claude-mythos-5-2']) {
+    const out = stripInvalidThinkingBlocks(build(model), { preserveThinkingBlocks: false })
+    assert.deepEqual(
+      out.messages[0].content.map((b) => b.type),
+      ['thinking', 'redacted_thinking', 'text'],
+      `${model} preserve=false`,
+    )
+  }
+  for (const model of ['claude-opus-5', 'claude-opus-4-8']) {
+    const out = stripInvalidThinkingBlocks(build(model), { preserveThinkingBlocks: false })
+    assert.deepEqual(out.messages[0].content.map((b) => b.type), ['thinking', 'text'], `${model} preserve=false`)
+  }
+})
+
 test('5.5 keeps a lone redacted block and a short non-dummy signature', () => {
   const kept = stripInvalidThinkingBlocks({
     model: 'claude-sonnet-5-5',

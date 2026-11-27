@@ -18,7 +18,6 @@ import {
   downgradeUngatedThinkingDisplay,
 } from './thinking.mjs'
 import {
-  applyMaxTokensCap,
   applyModelRequestRules,
   getCapabilities,
   isHaiku55Model,
@@ -119,6 +118,16 @@ export function hasUsableThinkingSignature(signature) {
   if (!value || value.length < 24) return false
   return !DUMMY_THINKING_SIGNATURES.has(value)
 }
+/** Models that accept an opaque redacted_thinking block as-is. */
+function redactedThinkingModel(model = '') {
+  const bare = String(model || '')
+    .split('[')[0]
+    .split('/')
+    .filter(Boolean)
+    .pop()
+  return /^claude-(?:(?:sonnet|opus|haiku)-5(?:[-.][0-9]+)?|(?:fable|mythos)-5(?:[-.][0-9]+)?)(?=-|$)/i.test(bare || '')
+}
+
 function signedThinkingModel(model = '') {
   if (isOpus55Model(model) || isHaiku55Model(model)) return true
   const bare = String(model || '')
@@ -126,13 +135,25 @@ function signedThinkingModel(model = '') {
     .split('/')
     .filter(Boolean)
     .pop()
-  return /^claude-sonnet-5(?:-5|\.5)(?=-|$)/i.test(bare || '')
+  // Only the models documented as signature-opaque: the 5.5 line (opus/sonnet/
+  // haiku), and the fable/mythos 5 family. opus-5 / sonnet-5 keep the strict
+  // length gate, matching the older signed-chain behaviour.
+  return /^claude-(?:(?:sonnet|opus|haiku)-5[-.]5|(?:fable|mythos)-5(?:[-.][0-9]+)?)(?=-|$)/i.test(bare || '')
 }
 
-/** 5.5 accepts any non-dummy signature. Length is not a checksum. */
+/** Claude 5.x accepts any non-dummy signature. Length is not a checksum. */
 function hasNonDummyThinkingSignature(signature) {
   const value = String(signature || '').trim()
   return value.length > 0 && !DUMMY_THINKING_SIGNATURES.has(value)
+}
+
+/**
+ * Signature gate for the preserve path. Claude 5.x keeps a short caller
+ * signature (`abcd` is opaque, not a checksum), but an absent or dummy one is
+ * still unusable, exactly as on older models.
+ */
+function hasPreservableSignature(signature, lenient) {
+  return lenient ? hasNonDummyThinkingSignature(signature) : hasUsableThinkingSignature(signature)
 }
 
 function dropSignedThinkingChain(messages) {
@@ -212,6 +233,7 @@ export function stripInvalidThinkingBlocks(body = {}, { preserveThinkingBlocks =
   // 5.5 accepts any non-dummy signature (it is not a checksum); older models
   // still need the length gate, so the preserve path must pick per model.
   const lenientSignature = signedThinkingModel(body.model)
+  const redactedModel = redactedThinkingModel(body.model)
   const chainModel = !preserveThinkingBlocks && (betweenTools || lenientSignature)
   let changed = false
   let chainBroken = false
@@ -234,12 +256,15 @@ export function stripInvalidThinkingBlocks(body = {}, { preserveThinkingBlocks =
       const type = block?.type
       if (type === 'thinking' || type === 'redacted_thinking') {
         if ((keepSigned || preserveThinkingBlocks) && message.role === 'assistant') {
-          // Omitted thinking keeps empty text; redacted thinking keeps encrypted data.
+          // Omitted thinking keeps empty text; redacted thinking keeps encrypted
+          // data, but only on the models that accept it as-is.
           if (preserveThinkingBlocks) {
-            const usable = lenientSignature
-              ? hasNonDummyThinkingSignature(block.signature)
-              : hasUsableThinkingSignature(block.signature)
-            if (type === 'redacted_thinking' || usable) {
+            const isRedacted = type === 'redacted_thinking'
+            // Redacted blocks are opaque ciphertext: keep any non-empty one on
+            // the models that take thinking at all, independent of the length
+            // gate that applies to plain signatures.
+            const keepRedacted = isRedacted && redactedModel && !!String(block.data || '').trim()
+            if (keepRedacted || (!isRedacted && hasPreservableSignature(block.signature, lenientSignature))) {
               pushUniqueThinking(block)
             } else {
               changed = true
@@ -478,7 +503,7 @@ export function prepareAnthropicRequest(
   // Model-aware thinking normalize (adaptive ↔ enabled) before other policy
   normalizeThinkingForModel(out)
   out = applyModelRequestRules(out)
-  applyMaxTokensCap(out)
+  // max_tokens is caller-owned; an over-cap value is the upstream's to reject.
   if (unofficial) {
     out = ensureUnofficialAdaptiveThinking(out)
     out = ensureUnofficialEffortHigh(out)
@@ -854,7 +879,6 @@ export function toStandardAnthropicBody(body, options = {}) {
     reuseCanonicalHistory: options.reuseCanonicalHistory === true && !isSmallTextTurn(body),
   })
   if (Array.isArray(shaped.tools)) shaped.tools = normalizeToolInputSchemas(shaped.tools)
-  applyMaxTokensCap(shaped)
   return scrubUpstreamClientBody(shaped, options)
 }
 

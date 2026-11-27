@@ -11,7 +11,6 @@ import {
   stripIllegalBodyContentFields,
 } from './sanitize.mjs'
 import { sanitizeAnthropicTools } from './web-search.mjs'
-import { defaultMaxTokensForModel } from './model-policy.mjs'
 
 export function officialMessagesBody(
   body = {},
@@ -24,7 +23,8 @@ export function officialMessagesBody(
   stripIllegalBodyContentFields(out)
   if (Array.isArray(out.tools)) out.tools = sanitizeAnthropicTools(out.tools)
   if (stream !== undefined) out.stream = !!stream
-  if (!out.max_tokens) out.max_tokens = defaultMaxTokensForModel(out.model)
+  // max_tokens is caller-owned: an omitted value stays omitted (Anthropic picks
+  // its own default) instead of being filled here.
   if (Array.isArray(out.tools) && out.tools.length === 0) delete out.tools
   if (out.stop_sequences) delete out.stop
   else if (out.stop != null) {

@@ -1,6 +1,6 @@
 import { mayRepairAutoModeReminder, repairAutoModeReminders } from './auto-mode-reminder.mjs'
 import { isEmptyEffortValue } from './log-fields.mjs'
-import { defaultMaxTokensForModel } from './model-policy.mjs'
+
 
 /**
  * Sanitize Anthropic Messages body for official API.
@@ -353,8 +353,8 @@ export function sanitizeAnthropicBody(
   }
 
   if (Array.isArray(out.tools) && out.tools.length === 0) delete out.tools
-  // Do not overwrite caller max_tokens (thinking budget). Only fill if missing.
-  if (!out.max_tokens) out.max_tokens = defaultMaxTokensForModel(out.model)
+  // max_tokens is caller-owned: an omitted value stays omitted, an explicit one
+  // is forwarded as sent (the upstream owns its cap).
   normalizeStop(out)
   const normalized = reuseHistory ? out : canonicalizeClaudeMessagesShape(out, { preserveContentShape })
   if (reuseHistory && out.system != null) out.system = promoteSystemToBlocks(out.system)

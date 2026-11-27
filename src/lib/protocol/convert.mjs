@@ -408,7 +408,7 @@ export function toClaudeMessages(protocol, body, opts = { rewrite: false, model_
       preserveContentShape: opts.preserve_content_shape === true,
       onSystemBlock: opts.onSystemBlock,
     })
-    if (!out.max_tokens) out.max_tokens = defaultMaxTokensForModel(out.model)
+    // Anthropic inbound: an omitted max_tokens is forwarded as omitted.
     return { claude: withUpstreamStream(out), mode: normalized !== body ? 'convert' : 'passthrough' }
   }
 

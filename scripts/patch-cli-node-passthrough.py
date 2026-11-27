@@ -12,21 +12,27 @@ So an `enabled`/`disabled` request that Anthropic would reject with 400 is sent
 as `adaptive` and comes back 200. kin-kernel is not involved: it forwards the body
 unchanged.
 
-Verified with scripts/verify-cli-node-passthrough.mjs (8/8 cases per mode):
-  stock           disabled/enabled -> adaptive; tool_choice any|tool -> auto
-  --mode thinking disabled/enabled reach the wire unchanged; tool_choice still auto
-  --mode all      thinking and tool_choice both reach the wire unchanged
-Mode `all` also stops the haiku/legacy normalization, so use `thinking` unless the
-whole policy should be off.
+Verified with scripts/verify-cli-node-passthrough.mjs and
+scripts/verify-cli-node-defaults.mjs:
+  stock           disabled/enabled -> adaptive; tool_choice any|tool -> auto;
+                  haiku<5.5 with omitted thinking -> {"type":"disabled"}
+  thinking        disabled/enabled reach the wire unchanged; tool_choice still auto
+  focus55         same as thinking, and scoped to the opus/sonnet 5.5 branch only
+  all             thinking and tool_choice both reach the wire unchanged, but the
+                  haiku<5.5 default is lost: an omitted thinking becomes adaptive
+                  and that model rejects it with 400
+
+Modes:
+  thinking  the opus/sonnet 5.5 thinking rewrite is removed; tool_choice and every
+            haiku rule stay (same single anchor as before)
+  focus55   alias of `thinking`, kept as the explicit name for the narrow fix
+  all       applyNativeModelPolicy returns immediately: every field passes through,
+            including the haiku<5.5 default that protects those models
 
 Usage (Linux x86-64, the artifact's own platform):
   python3 scripts/patch-cli-node-passthrough.py --input cli-node --mode thinking --output cli-node.patched
   python3 scripts/patch-cli-node-passthrough.py --input cli-node --mode all      --output cli-node.patched
   python3 scripts/patch-cli-node-passthrough.py --input cli-node --mode thinking --check
-
-Modes:
-  thinking  only the thinking rewrite is removed; tool_choice and haiku rules stay
-  all       applyNativeModelPolicy returns immediately: every field passes through as sent
 
 The artifact ships UPX-packed, so the script unpacks it, applies a same-length
 byte replacement (no offsets move) and packs the result again with
@@ -62,12 +68,49 @@ ALL_OLD = (
 )
 ALL_NEW = ALL_OLD.replace(b'typeof body !== "object"', b'typeof body === "object"', 1)
 
+# --- mode: tool_choice ----------------------------------------------------
+# The tail of applyNativeModelPolicy forces any|tool|required to "auto" and
+# stamps strict:true on the named tool. Returning before the normalization keeps
+# the caller's choice; the opus computer-tool migration above it still runs.
+CHOICE_OLD = (
+    b'  const choice = body.tool_choice;\n'
+    b'  const choiceType = typeof choice === "string" ? choice.toLowerCase() : choice && typeof choice === "object" && ("type" in choice) ? String(choice.type || "").toLowerCase() : "";\n'
+    b'  if (choiceType !== "any" && choiceType !== "tool" && choiceType !== "required")\n'
+    b'    return;'
+)
+_CHOICE_COND = b'if (choiceType !== "any" && choiceType !== "tool" && choiceType !== "required")'
+# Same length: pad inside the parentheses so no offset moves.
+_CHOICE_COND_OFF = b"if (false" + b" " * (len(_CHOICE_COND) - len(b"if (false)")) + b")"
+assert len(_CHOICE_COND) == len(_CHOICE_COND_OFF), (len(_CHOICE_COND), len(_CHOICE_COND_OFF))
+CHOICE_NEW = CHOICE_OLD.replace(_CHOICE_COND, _CHOICE_COND_OFF, 1)
+
+# The other rewrite site: the caller's tool_choice is replaced when thinking is
+# on, or when the model rejects disabled thinking. Neutralize the whole gate.
+GATE_COND = (
+    b'!options2.wireBody && options2.toolChoice?.type === "tool" && (thinking?.type === "enabled"'
+    b' || thinking?.type === "adaptive" || thinking === undefined && modelRejectsDisabledThinking(options2.model))'
+)
+assert len(GATE_COND) == 199, len(GATE_COND)
+GATE_NEW = b"false" + b" " * (len(GATE_COND) - len(b"false"))
+
 assert len(THINK_OLD) == len(THINK_NEW)
 assert len(ALL_OLD) == len(ALL_NEW)
+assert len(CHOICE_OLD) == len(CHOICE_NEW)
 
+# Each mode is a list of (old, new) byte swaps applied in order. Every swap is
+# same-length so no offset moves.
 MODES = {
-    "thinking": (THINK_OLD, THINK_NEW),
-    "all": (ALL_OLD, ALL_NEW),
+    # opus/sonnet 5.5 thinking only; tool_choice and the haiku rules stay.
+    "thinking": [(THINK_OLD, THINK_NEW)],
+    # same as thinking, under the name used when the scope matters.
+    "focus55": [(THINK_OLD, THINK_NEW)],
+    # thinking + tool_choice, but the haiku<5.5 disabled default still applies
+    # (reviewer-facing name: the caller's fields pass through, model safety nets
+    # remain).
+    "fields": [(THINK_OLD, THINK_NEW), (CHOICE_OLD, CHOICE_NEW), (GATE_COND, GATE_NEW)],
+    # everything: applyNativeModelPolicy returns immediately, which also drops
+    # the haiku<5.5 default and makes omitted thinking become adaptive there.
+    "all": [(ALL_OLD, ALL_NEW)],
 }
 
 
@@ -120,10 +163,8 @@ def main():
         print("input is UPX-packed and no upx binary was found; pass --upx /path/to/upx")
         return 2
 
-    old, new = MODES[args.mode]
+    swaps = MODES[args.mode]
     out_dir = os.path.dirname(os.path.abspath(args.output or args.input))
-    offset = changed = 0
-    patched = b""
 
     work = tempfile.mkdtemp(prefix="cli-node-patch-")
     try:
@@ -134,23 +175,27 @@ def main():
             with open(plain, "rb") as f:
                 data = f.read()
 
-        if new in data:
-            print("already patched (mode %s)" % args.mode)
+        # `all` already neutralizes the other two anchors.
+        if args.mode != "all" and ALL_NEW in data:
+            print("already patched with mode all, which covers mode %s; nothing to do" % args.mode)
             return 1
-        # The two patches sit at different anchors, so `all` can layer on `thinking`.
-        if args.mode == "thinking" and ALL_NEW in data:
-            print("already patched with mode all, which covers mode thinking; nothing to do")
+        if all(new in data for old, new in swaps):
+            print("already patched (mode %s)" % args.mode)
             return 1
         stacked = args.mode == "all" and THINK_NEW in data
 
-        count = data.count(old)
-        if count != 1:
-            print("anchor for mode %s found %d times, expected 1; cli-node changed, re-locate the code" % (args.mode, count))
-            return 3
-        offset = data.find(old)
+        offsets = []
+        for old, new in swaps:
+            count = data.count(old)
+            if count != 1:
+                print("anchor for mode %s found %d times, expected 1; cli-node changed, re-locate the code"
+                      % (args.mode, count))
+                return 3
+            offsets.append(data.find(old))
         if args.check:
-            print("patchable (mode %s) at offset %d of the %s binary (sha256 %s)"
-                  % (args.mode, offset, "unpacked" if packed else "input", before))
+            print("patchable (mode %s) at offset(s) %s of the %s binary (sha256 %s)"
+                  % (args.mode, ", ".join(str(o) for o in offsets),
+                     "unpacked" if packed else "input", before))
             return 0
         if not args.output:
             print("--output is required unless --check")
@@ -159,8 +204,12 @@ def main():
             print("output directory does not exist: %s" % out_dir)
             return 2
 
-        patched = data[:offset] + new + data[offset + len(old):]
-        assert len(patched) == len(data)
+        patched = data
+        for old, new in swaps:
+            at = patched.find(old)
+            patched = patched[:at] + new + patched[at + len(old):]
+            assert len(patched) == len(data)
+        offset = offsets[0]
         changed = sum(1 for a, b in zip(data, patched) if a != b)
 
         if packed and not args.no_repack:
