@@ -935,8 +935,28 @@ export function hasForcedToolChoice(body) {
   return ['tool', 'any'].includes(body?.tool_choice?.type)
 }
 
-/** Thinking is caller-owned: neither an omitted nor an explicit value is rewritten locally. */
+function adaptiveOnlyThinking(thinking) {
+  const display = thinking && typeof thinking === 'object' ? thinking.display : undefined
+  if (display != null && String(display).trim() !== '') return { type: 'adaptive', display }
+  return { type: 'adaptive' }
+}
+
+/**
+ * Thinking is caller-owned, except on models whose config declares
+ * `on_enabled: convert_to_adaptive`: those reject `type: enabled` upstream, so the
+ * manual budget is folded into the model's own adaptive shape before the wire.
+ */
 export function normalizeThinkingByPolicy(body = {}) {
+  if (!loaded) loadModelPolicy()
+  if (!body || typeof body !== 'object') return body
+  if (policy.defaults.normalize_thinking === false) return body
+  const thinking = body.thinking
+  if (!thinking || typeof thinking !== 'object') return body
+  const params = getModelEntry(body.model || '').params || {}
+  if (params.on_enabled !== 'convert_to_adaptive') return body
+  const type = String(thinking.type || '').toLowerCase()
+  if (type !== 'disabled' && type !== 'enabled' && type !== 'adaptive') return body
+  body.thinking = adaptiveOnlyThinking(thinking)
   return body
 }
 
