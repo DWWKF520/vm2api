@@ -97,6 +97,17 @@ assert len(THINK_OLD) == len(THINK_NEW)
 assert len(ALL_OLD) == len(ALL_NEW)
 assert len(CHOICE_OLD) == len(CHOICE_NEW)
 
+# "all" also removes the Haiku<5.5 `disabled` default, so a body that omits
+# thinking reaches this late branch and gets an explicit adaptive config. Models
+# like Haiku 4.5 reject that. Neutralize the branch so an omitted thinking stays
+# omitted and the upstream default applies.
+NODEFAULT_OLD = (
+    b'if (options2.wireBody && !Object.hasOwn(options2.wireBody, "thinking")'
+    b' && !Object.hasOwn(options2.wireBody, "thread") && thinkingConfig.type === "adaptive")'
+)
+NODEFAULT_NEW = b"if (false" + b" " * (len(NODEFAULT_OLD) - len(b"if (false)")) + b")"
+assert len(NODEFAULT_OLD) == len(NODEFAULT_NEW)
+
 # Each mode is a list of (old, new) byte swaps applied in order. Every swap is
 # same-length so no offset moves.
 MODES = {
@@ -111,6 +122,9 @@ MODES = {
     # everything: applyNativeModelPolicy returns immediately, which also drops
     # the haiku<5.5 default and makes omitted thinking become adaptive there.
     "all": [(ALL_OLD, ALL_NEW)],
+    # layered on `all`: stop the late "omitted thinking -> adaptive" injection so
+    # models without adaptive support keep the upstream default.
+    "nodefault": [(ALL_OLD, ALL_NEW), (NODEFAULT_OLD, NODEFAULT_NEW)],
 }
 
 
@@ -175,14 +189,17 @@ def main():
             with open(plain, "rb") as f:
                 data = f.read()
 
-        # `all` already neutralizes the other two anchors.
-        if args.mode != "all" and ALL_NEW in data:
+        # `all` already neutralizes the other two anchors; `nodefault` is the one
+        # mode designed to be layered on top of an existing `all`.
+        if args.mode == "nodefault" and ALL_NEW in data and ALL_OLD not in data:
+            swaps = [(NODEFAULT_OLD, NODEFAULT_NEW)]
+        if args.mode not in ("all", "nodefault") and ALL_NEW in data:
             print("already patched with mode all, which covers mode %s; nothing to do" % args.mode)
             return 1
         if all(new in data for old, new in swaps):
             print("already patched (mode %s)" % args.mode)
             return 1
-        stacked = args.mode == "all" and THINK_NEW in data
+        stacked = args.mode in ("all", "nodefault") and THINK_NEW in data
 
         offsets = []
         for old, new in swaps:
