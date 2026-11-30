@@ -304,12 +304,14 @@ export function resolveVmCharacteristicHeaders(identity = {}, reqHeaders = {}, h
     }
     return applyReplayBetaPolicy(base, model, true, want1m)
   }
-  // Unofficial: ignore inbound protocol / UA. Stored CLI betas fill gaps; VM fingerprint wins.
+  // Unofficial: caller beta tokens pass through; stored CLI betas fill gaps,
+  // VM fingerprint wins on the remaining protocol headers.
   const base = {
     ...DEFAULTS,
     ...stored,
     ...device,
     'anthropic-dangerous-direct-browser-access': 'true',
+    ...(incoming['anthropic-beta'] ? { 'anthropic-beta': incoming['anthropic-beta'] } : {}),
   }
   return applyReplayBetaPolicy(base, model, false, want1m)
 }
@@ -328,6 +330,10 @@ export function resolveCrsHeaders(reqHeaders = {}, homeDir = '', identity = null
     return applyReplayBetaPolicy({ ...DEFAULTS, ...protocolHeadersOnly(incoming) }, model, true, want1m)
   }
   const stored = loadStoredHeaders(homeDir) || {}
-  const merged = { ...DEFAULTS, ...stored }
+  const merged = {
+    ...DEFAULTS,
+    ...stored,
+    ...(incoming['anthropic-beta'] ? { 'anthropic-beta': incoming['anthropic-beta'] } : {}),
+  }
   return applyReplayBetaPolicy(merged, model, false, want1m)
 }

@@ -13,7 +13,7 @@ import {
   alignSamplingWithThinking,
   modelSupportsMidConversationSystem,
 } from './anthropic-policy.mjs'
-import { liftMidConversationSystemMessages, promoteContentToBlocks } from './sanitize.mjs'
+import { liftMidConversationSystemMessages, promoteContentToBlocks, promoteSystemToBlocks } from './sanitize.mjs'
 import { applyThinkingDisplay, thinkingDisplayMode } from './thinking.mjs'
 import { ensureOutputConfigSchema } from './request-rectifier.mjs'
 import {
@@ -175,6 +175,21 @@ function textOf(block) {
 }
 
 /**
+ * Caller system text as plain block objects, billing excluded. Zero persona
+ * moves caller system into the first user turn; cli-node only adopts
+ * `wireSystem` as system when a block carries `cache_control`, so the caller
+ * instructions must be appended here to win over the CLI identity.
+ */
+function callerSystemBlocksForZero(system) {
+  const blocks = promoteSystemToBlocks(system)
+  if (!Array.isArray(blocks)) return []
+  return blocks
+    .filter((block) => block && typeof block === 'object' && typeof block.text === 'string')
+    .map((block) => ({ type: 'text', text: block.text }))
+    .filter((block) => block.text.trim() && !/^\s*x-anthropic-billing-header:/i.test(block.text))
+}
+
+/**
  * Every cli-hop request leaves as the captured Claude Code shape: the identity
  * sentence, then the caller's own prompt. Both markers omit ttl. A request that
  * already has that identity keeps its second block; anything else is joined
@@ -299,6 +314,7 @@ export function prepareCliHopBody(
     autoCompactWindow = null,
     routing = null,
     personaPreset = null,
+    callerSystem = null,
   } = {},
 ) {
   if (requestContext?.purpose === 'auto_mode_classifier') return prepareClassifierBody(canonicalBody, { stream })
@@ -412,6 +428,32 @@ export function prepareCliHopBody(
             return { ...message, content }
           })
         }
+      }
+    }
+  }
+  // Zero keeps the caller's system text only as a user-turn reminder, which puts
+  // the CLI identity in the authoritative system slot. Append the caller blocks
+  // to system and mark the last one so cli-node's wireSystemBlocks() adopts them.
+  if (preparedZero && !requestContext) {
+    const callerBlocks = callerSystemBlocksForZero(callerSystem ?? canonicalBody?.system)
+    if (callerBlocks.length) {
+      const current = Array.isArray(body.system) ? body.system : []
+      const callerTexts = new Set(callerBlocks.map((block) => block.text))
+      const seen = new Set(current.map((block) => textOf(block)))
+      const add = callerBlocks.filter((block) => !seen.has(block.text))
+      if (add.length) {
+        add[add.length - 1].cache_control = { type: 'ephemeral', ttl: normalizeCacheTtl(cacheTtl) }
+        body = { ...body, system: [...current, ...add] }
+      } else if (current.length && !current.some((block) => block?.cache_control)) {
+        // Zero already put the caller blocks into system; cli-node still needs a
+        // marker to prefer wireSystem over its own identity prompt.
+        const next = current.map((block) => ({ ...block }))
+        for (let i = next.length - 1; i >= 0; i--) {
+          if (!callerTexts.has(textOf(next[i]))) continue
+          next[i].cache_control = { type: 'ephemeral', ttl: normalizeCacheTtl(cacheTtl) }
+          break
+        }
+        body = { ...body, system: next }
       }
     }
   }

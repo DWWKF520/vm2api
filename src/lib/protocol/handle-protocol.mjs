@@ -1760,6 +1760,7 @@ export function createHandleProtocol(deps) {
       inferenceBackend !== 'api' &&
       !requestContext &&
       !officialPassthrough &&
+      personaMode !== 'zero' &&
       (!officialTraffic || hasForeignSystemBlock(ctx.body.system)) &&
       thirdPartyRelocateEnabled(getRouting())
     ) {
@@ -2367,6 +2368,7 @@ export function createHandleProtocol(deps) {
               autoCompactWindow: ctx.autoCompactWindow,
               routing: routingNow,
               personaPreset: !requestContext && !officialPassthrough ? resolvedPersona : null,
+              callerSystem: !requestContext && !officialPassthrough ? inbound?.system : null,
             })
             if (!requestContext) {
               hopBody = ensureBillingAttribution(hopBody, {
