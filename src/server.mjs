@@ -1984,6 +1984,8 @@ const server = http.createServer(async (req, res) => {
       })
     }
     if (req.method === 'POST' && (p === '/v1/messages' || p === '/messages')) {
+      const versionError = anthropicVersionError(req.headers)
+      if (versionError) return json(res, 400, versionError)
       return await handleProtocol(req, res, 'anthropic.messages', p)
     }
     if (req.method === 'POST' && (p === '/v1/alpha/search' || p === '/alpha/search')) {
@@ -2044,6 +2046,25 @@ server.on('clientError', (err, socket) => {
 })
 
 const publicEndpoint = (suffix) => (cfg.base_url ? `${cfg.base_url}${suffix}` : null)
+
+/** Official Messages API error envelope for an anthropic-version the upstream would reject. */
+function anthropicVersionError(headers = {}) {
+  const raw = headers['anthropic-version']
+  if (raw == null || String(raw).trim() === '') {
+    return {
+      type: 'error',
+      error: { type: 'invalid_request_error', message: 'anthropic-version: header is required' },
+    }
+  }
+  const value = String(raw).trim()
+  if (value !== '2023-06-01') {
+    return {
+      type: 'error',
+      error: { type: 'invalid_request_error', message: `anthropic-version: "${value}" is not a valid version` },
+    }
+  }
+  return null
+}
 
 const pub = {
   base_url: cfg.base_url,

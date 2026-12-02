@@ -455,6 +455,13 @@ export function prepareCliHopBody(
         }
         body = { ...body, system: next }
       }
+    } else {
+      // No caller system: keep the CLI identity in the authoritative slot so
+      // the model still presents as Claude Code instead of a generic assistant.
+      const current = Array.isArray(body.system) ? body.system : []
+      if (!current.some((block) => textOf(block).trim() === CRS_OFFICIAL_CLI_SYSTEM)) {
+        body = { ...body, system: [...current, { type: 'text', text: CRS_OFFICIAL_CLI_SYSTEM }] }
+      }
     }
   }
   const prepared = applyEagerToolStreaming(body, routing)

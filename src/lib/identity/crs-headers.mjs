@@ -306,12 +306,14 @@ export function resolveVmCharacteristicHeaders(identity = {}, reqHeaders = {}, h
   }
   // Unofficial: caller beta tokens pass through; stored CLI betas fill gaps,
   // VM fingerprint wins on the remaining protocol headers.
+  const callerProtocol = {}
+  if (incoming['anthropic-beta']) callerProtocol['anthropic-beta'] = incoming['anthropic-beta']
   const base = {
     ...DEFAULTS,
     ...stored,
     ...device,
     'anthropic-dangerous-direct-browser-access': 'true',
-    ...(incoming['anthropic-beta'] ? { 'anthropic-beta': incoming['anthropic-beta'] } : {}),
+    ...callerProtocol,
   }
   return applyReplayBetaPolicy(base, model, false, want1m)
 }
