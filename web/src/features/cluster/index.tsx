@@ -35,6 +35,8 @@ import {
   clusterNodesQueryOptions,
 } from '@/features/cluster/queries'
 import { SshPanel, type SshPanelTab } from '@/features/cluster/ssh-panel'
+import { setClusterNodeOwner } from '@/features/cluster/queries'
+import { usersQueryOptions } from '@/features/users/queries'
 import { vmPoolsQueryOptions } from '@/features/keys/vm-pools-card'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import { CreateVmDialog } from '@/features/vm/create-vm-dialog'
@@ -157,6 +159,24 @@ export function ClusterPage() {
     onSuccess: (_data, id) => {
       toast.success('已移除节点')
       if (panel?.id === id) setPanel(null)
+      qc.invalidateQueries({ queryKey: CLUSTER_NODES_KEY })
+    },
+    onError: (err) => toast.error(err.message),
+  })
+  const managers = useQuery({
+    ...usersQueryOptions(),
+    enabled: canManage,
+  })
+  const setOwner = useMutation({
+    mutationFn: ({
+      nodeId,
+      userId,
+    }: {
+      nodeId: string
+      userId: string | null
+    }) => setClusterNodeOwner(nodeId, userId),
+    onSuccess: () => {
+      toast.success('已更新集群归属')
       qc.invalidateQueries({ queryKey: CLUSTER_NODES_KEY })
     },
     onError: (err) => toast.error(err.message),
@@ -313,6 +333,19 @@ ANTI-PATTERN: Local board vs remote table, lifetime spend per host, one-sample l
               onRemove={setDropTarget}
               onCreate={setCreateOn}
               onMigrate={setMoveVm}
+              managers={
+                canManage
+                  ? (managers.data?.items || []).filter(
+                      (u) => u.role === 'manager' && u.enabled
+                    )
+                  : undefined
+              }
+              ownerPending={setOwner.isPending}
+              onSetOwner={
+                canManage
+                  ? (nodeId, userId) => setOwner.mutate({ nodeId, userId })
+                  : undefined
+              }
             />
           </Card>
         </div>

@@ -1287,7 +1287,13 @@ async function syncBootEgress() {
 }
 if (STANDBY) runAtActivation('egress-sync', syncBootEgress)
 else await syncBootEgress()
-const clusterRoutes = createClusterRoutes({ manager: clusterManager, json, readBody, ok: panel.ok })
+const clusterRoutes = createClusterRoutes({
+  manager: clusterManager,
+  json,
+  readBody,
+  ok: panel.ok,
+  nodeOwnerUser: (id) => panelUsers.getById(id),
+})
 const slotShell = createSlotShell({
   projectRoot: cfg.paths.project,
   importOauth: commitImportedOauth,

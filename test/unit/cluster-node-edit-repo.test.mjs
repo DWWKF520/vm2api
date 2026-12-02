@@ -31,7 +31,9 @@ function setup(t, secret) {
     }
   })
   const db = new DatabaseSync(':memory:')
-  db.exec(fs.readFileSync(new URL('../../src/lib/db/migrations/026_cluster_nodes.sql', import.meta.url), 'utf8'))
+  for (const file of ['026_cluster_nodes.sql', '069_cluster_node_owner.sql']) {
+    db.exec(fs.readFileSync(new URL(`../../src/lib/db/migrations/${file}`, import.meta.url), 'utf8'))
+  }
   t.after(() => db.close())
   return { db, repo: new ClusterNodesRepo(db) }
 }

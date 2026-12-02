@@ -6,6 +6,7 @@
 
 import { getDb } from '../database.mjs'
 import { maybeDecrypt, maybeEncrypt } from '../secure.mjs'
+import { normalizeOwnerId } from '../../admin/resource-owner.mjs'
 
 const PUBLIC_COLUMNS = [
   'id',
@@ -17,6 +18,7 @@ const PUBLIC_COLUMNS = [
   'host_key_alg',
   'host_key_sha256',
   'jump_node_id',
+  'owner_user_id',
   'created_at',
   'updated_at',
 ]
@@ -128,6 +130,17 @@ export class ClusterNodesRepo {
     if (!now) return null
     const row = this._updateLabel.get(label, now, id, expectedUpdatedAt)
     return row ? { ...row } : null
+  }
+
+  /**
+   * Delegate the cluster to a manager (owner_user_id) or take it back (null).
+   * Like setPlatform: not a connection edit, leaves updated_at alone.
+   */
+  setOwner(id, ownerId) {
+    return (
+      this._stmt('UPDATE cluster_nodes SET owner_user_id = ? WHERE id = ?')
+        .run(normalizeOwnerId(ownerId), id).changes > 0
+    )
   }
 
   remove(id) {

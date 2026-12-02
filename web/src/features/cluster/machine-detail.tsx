@@ -1,9 +1,17 @@
 import { Link } from '@tanstack/react-router'
 import type { Vm } from '@/types/panel-vm'
+import type { PanelUser } from '@/types/panel-users'
 import { fmtUsd } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { proxyHostLabel } from '@/lib/vm-status'
 import { Button } from '@/components/ui/button'
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
 import { StatusMark } from '@/components/status-mark'
 import type { DetailRow } from '@/features/cluster/connection-rows'
 import { MachineChip } from '@/features/cluster/machine-table'
@@ -24,6 +32,54 @@ const DOT: Record<NonNullable<DetailRow['tone']>, string> = {
   ok: 'var(--status-ok)',
   caution: 'var(--status-caution)',
   bad: 'var(--status-bad)',
+}
+
+/** 集群标签归属：绑定普通管理员后，落到该节点（同标签一起）的机器自动归他。 */
+function OwnerSelect({
+  m,
+  managers,
+  pending,
+  onSetOwner,
+}: {
+  m: ClusterMachine
+  managers: PanelUser[]
+  pending: boolean
+  onSetOwner: (nodeId: string, userId: string | null) => void
+}) {
+  const owner = m.remote?.owner_user_id || ''
+  return (
+    <div className='flex items-center gap-1.5 text-xs text-muted-foreground'>
+      <span className='shrink-0'>归属管理员</span>
+      <Select
+        value={owner || 'platform'}
+        disabled={pending}
+        onValueChange={(v) =>
+          onSetOwner(m.id, v === 'platform' ? null : v)
+        }
+      >
+        <SelectTrigger
+          size='sm'
+          className='h-7 w-[148px] text-xs'
+          title='绑定后，落到该集群标签的机器自动归属该管理员'
+        >
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          <SelectItem value='platform'>平台自管</SelectItem>
+          {managers.map((u) => (
+            <SelectItem key={u.id} value={u.id}>
+              {u.username}
+            </SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+      {owner ? (
+        <span className='hidden text-[11px] text-muted-foreground/80 xl:inline'>
+          同标签节点一起绑定
+        </span>
+      ) : null}
+    </div>
+  )
 }
 
 function MachineTabs({
@@ -357,6 +413,9 @@ export function MachineDetail({
   onRemove,
   onCreate,
   onMigrate,
+  managers,
+  ownerPending,
+  onSetOwner,
 }: {
   machines: ClusterMachine[]
   selectedId: string
@@ -375,6 +434,10 @@ export function MachineDetail({
   onRemove: (m: ClusterMachine) => void
   onCreate: (m: ClusterMachine) => void
   onMigrate: (vm: Vm) => void
+  /** 可绑定的普通管理员列表（仅 admin 传入）。 */
+  managers?: PanelUser[]
+  ownerPending?: boolean
+  onSetOwner?: (nodeId: string, userId: string | null) => void
 }) {
   const m = machines.find((x) => x.id === selectedId) || machines[0]
   if (!m) return null
@@ -388,6 +451,14 @@ export function MachineDetail({
           {m.address}
         </span>
         <StatusMark tone={m.tone} />
+        {canManage && m.role === 'remote' && managers && onSetOwner ? (
+          <OwnerSelect
+            m={m}
+            managers={managers}
+            pending={!!ownerPending}
+            onSetOwner={onSetOwner}
+          />
+        ) : null}
         <div className='ms-auto flex items-center gap-1.5'>
           {m.role === 'local' ? (
             <Button

@@ -258,6 +258,37 @@ test('migration API is administrator-only, including job history', () => {
   }
 })
 
+test('migration reassigns owner to the target node\'s bound manager; rollback restores the original', async (t) => {
+  const success = fixture(t)
+  success.args.nodeOwner = (nodeId) => (nodeId === 'node-b' ? 'panel-manager' : null)
+  await startSlotMigration(success.args).done
+  const moved = getVm(success.root, success.args.id)
+  assert.equal(moved.owner_user_id, 'panel-manager')
+  assert.equal(moved.origin, 'admin_assigned')
+
+  const rolled = fixture(t, {
+    diagnose: async (current) => {
+      if (current.node_id === 'node-a') return { ok: true }
+      throw new Error('interrupted')
+    },
+  })
+  rolled.args.nodeOwner = (nodeId) => (nodeId === 'node-b' ? 'panel-manager' : null)
+  await startSlotMigration(rolled.args).done
+  const restored = getVm(rolled.root, rolled.args.id)
+  assert.equal(restored.node_id, 'node-a')
+  assert.equal(restored.owner_user_id, null)
+  assert.equal(restored.origin, null)
+})
+
+test('migration to an unbound node keeps the existing owner', async (t) => {
+  const f = fixture(t)
+  f.args.nodeOwner = () => null
+  await startSlotMigration(f.args).done
+  const moved = getVm(f.root, f.args.id)
+  assert.equal(moved.node_id, 'node-b')
+  assert.equal(moved.owner_user_id, undefined)
+})
+
 const helper = fileURLToPath(new URL('../../src/lib/cluster/slot-transfer.py', import.meta.url))
 test('SSH helper round-trips a sparse cold disk, credentials, metadata and normal links; excludes transient run data', (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'slot-transfer-'))

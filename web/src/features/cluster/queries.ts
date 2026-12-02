@@ -90,6 +90,17 @@ export function updateClusterNode(
   })
 }
 
+/** 集群标签绑定 / 解绑普通管理员；userId 为 null 时收回平台自管。 */
+export function setClusterNodeOwner(nodeId: string, userId: string | null) {
+  return api<{ items: ClusterApiNode[] }>(
+    `${nodePath(nodeId)}/owner`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify({ user_id: userId }),
+    }
+  )
+}
+
 /**
  * 放置预检。服务端是 POST（要实际 SSH 过去跑检查），但语义是只读观测，
  * 按 节点 + 内核 缓存成 query；不自动轮询，由调用方手动 refetch。

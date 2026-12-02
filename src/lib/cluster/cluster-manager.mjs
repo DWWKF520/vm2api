@@ -863,6 +863,27 @@ export class ClusterManager {
     }
   }
 
+  /**
+   * Delegate the cluster label to a manager (one cluster label, one manager): the
+   * binding applies to every node carrying the same label. `ownerId` null revokes.
+   * Not a connection edit: SSH links and updated_at stay untouched.
+   */
+  setNodeOwner(id, ownerId) {
+    const node = this.repo.get(id)
+    if (!node) throw new ClusterError(404, 'node_not_found', '节点不存在')
+    const owner = ownerId == null || ownerId === '' ? null : String(ownerId).trim() || null
+    const siblings = this.repo.list().filter((row) => row.label === node.label)
+    for (const row of siblings) this.repo.setOwner(row.id, owner)
+    return siblings.map((row) => this.repo.get(row.id))
+  }
+
+  /** The manager this node's cluster is delegated to (owner binding), or null. */
+  nodeManagerOf(nodeId) {
+    const node = this.repo.get(nodeId)
+    const owner = node?.owner_user_id
+    return owner ? String(owner) : null
+  }
+
   _nodesChanged() {
     try {
       this.onNodesChanged?.()

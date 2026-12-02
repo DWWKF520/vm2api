@@ -34,7 +34,7 @@ function clampInt(v, lo, hi, dflt) {
   return Math.min(hi, Math.max(lo, n))
 }
 
-export function createClusterRoutes({ manager, json, readBody, ok }) {
+export function createClusterRoutes({ manager, json, readBody, ok, nodeOwnerUser = null }) {
   function fail(res, err) {
     const status = err instanceof ClusterError ? err.status : 500
     const code = err instanceof ClusterError ? err.code : 'cluster_error'
@@ -67,6 +67,33 @@ export function createClusterRoutes({ manager, json, readBody, ok }) {
     if (sub === '' && m === 'PATCH') {
       const body = await readBody(req, MAX_BODY)
       return json(res, 200, ok(await manager.update(id, body)))
+    }
+    if (sub === '/owner' && m === 'PATCH') {
+      // Delegate the cluster label to a manager (or revoke with null). Admin-only
+      // via the panel ACL gate; the binding applies to every node with the label.
+      const body = await readBody(req, MAX_BODY)
+      const raw = body?.user_id ?? body?.owner_user_id ?? null
+      const ownerId = raw == null || raw === '' ? null : String(raw).trim()
+      if (ownerId) {
+        const user = nodeOwnerUser?.(ownerId)
+        if (!user) {
+          return json(res, 404, {
+            ok: false,
+            error: { type: 'cluster', code: 'user_not_found', message: '用户不存在' },
+          })
+        }
+        if (user.role !== 'manager') {
+          return json(res, 400, {
+            ok: false,
+            error: {
+              type: 'cluster',
+              code: 'invalid_owner_role',
+              message: '集群只能绑定给普通管理员（manager）',
+            },
+          })
+        }
+      }
+      return json(res, 200, ok({ items: manager.setNodeOwner(id, ownerId) }))
     }
     if (sub === '/probe' && m === 'POST') {
       const body = await readBody(req, MAX_BODY)

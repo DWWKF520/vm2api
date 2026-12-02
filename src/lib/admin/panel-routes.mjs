@@ -2167,6 +2167,7 @@ export function createPanelHandler(ctx) {
             proxyPool,
             watchdog: ctx.kernelWatchdog,
             poolScheduler: ctx.poolScheduler,
+            nodeOwner: (nodeId) => ctx.clusterManager?.nodeManagerOf?.(nodeId) || null,
             ops: ctx.slotMigrationOps,
           })
           return json(res, 202, panel.ok(job))
@@ -6038,8 +6039,16 @@ export function createPanelHandler(ctx) {
           vm.origin = VM_ORIGIN.adminAssigned
         } else {
           const explicitOwner = normalizeOwnerId(body.owner_user_id)
-          vm.owner_user_id = explicitOwner
-          vm.origin = explicitOwner ? VM_ORIGIN.userCreated : VM_ORIGIN.platform
+          // 集群标签绑定了 manager 时，落到该节点的机器自动归属（显式指定优先）。
+          const nodeOwner =
+            !explicitOwner && nodeId ? ctx.clusterManager?.nodeManagerOf?.(nodeId) || null : null
+          const assignedOwner = explicitOwner || nodeOwner
+          vm.owner_user_id = assignedOwner
+          vm.origin = explicitOwner
+            ? VM_ORIGIN.userCreated
+            : assignedOwner
+              ? VM_ORIGIN.adminAssigned
+              : VM_ORIGIN.platform
         }
         if (nodeId) vm.node_id = nodeId
         stampVmKind(vm, body)

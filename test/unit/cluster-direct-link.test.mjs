@@ -232,7 +232,7 @@ test('SocketRelay waits for the gate before forwarding bytes and can fall back t
 
 function managerWithRepo(t, options = {}) {
   const db = new DatabaseSync(':memory:')
-  for (const name of ['026_cluster_nodes.sql', '039_cluster_node_direct_links.sql']) {
+  for (const name of ['026_cluster_nodes.sql', '039_cluster_node_direct_links.sql', '069_cluster_node_owner.sql']) {
     db.exec(fs.readFileSync(new URL(`../../src/lib/db/migrations/${name}`, import.meta.url), 'utf8'))
   }
   db.exec('PRAGMA foreign_keys = ON')

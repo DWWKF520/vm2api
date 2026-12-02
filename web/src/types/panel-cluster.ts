@@ -16,6 +16,8 @@ export type ClusterApiNode = {
   host_key_alg: string
   host_key_sha256: string
   jump_node_id: string | null
+  /** 集群标签绑定的普通管理员；落到该节点的机器自动归属。null = 平台自管。 */
+  owner_user_id?: string | null
   created_at: string
   updated_at: string
   /** 连上后按 `uname -s` 识别；老服务端没有该字段时按 linux。 */

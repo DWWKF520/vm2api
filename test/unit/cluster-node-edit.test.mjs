@@ -11,7 +11,7 @@ import { dockerPing, sshDocker } from '../../src/lib/cluster/docker-remote.mjs'
 import { ClusterNodesRepo } from '../../src/lib/db/repos/cluster-nodes-repo.mjs'
 
 const { Server, utils } = ssh2
-const schema = ['026_cluster_nodes.sql', '039_cluster_node_direct_links.sql']
+const schema = ['026_cluster_nodes.sql', '039_cluster_node_direct_links.sql', '069_cluster_node_owner.sql']
   .map((name) => fs.readFileSync(new URL(`../../src/lib/db/migrations/${name}`, import.meta.url), 'utf8'))
   .join('\n')
 const key = () => utils.generateKeyPairSync('ecdsa', { bits: 256 })

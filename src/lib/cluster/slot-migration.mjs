@@ -4,6 +4,7 @@ import path from 'node:path'
 import { isCodexVm } from '../vm/vm-kind.mjs'
 import { resolveKernelDataplane } from '../vm/slot-engine.mjs'
 import { applyHold } from '../pool/schedule-state.mjs'
+import { VM_ORIGIN } from '../admin/resource-owner.mjs'
 import { getVm, patchVmRecord, clearScheduleHold } from '../vm/vm-registry.mjs'
 import { isValidVmId, withVmLock } from '../vm/vm-file.mjs'
 import { slotMemory, VM_MEMORY_OPTIONS } from '../vm/machine-spec.mjs'
@@ -99,7 +100,9 @@ export function startSlotMigration(args) {
     },
   }
   active.set(projectRoot, job)
-  job.done = withVmLock(path.join(projectRoot, 'vms', `${id}.json`), () => runMigration(args, job))
+  job.done = withVmLock(path.join(projectRoot, 'vms', `${id}.json`), () =>
+    runMigration({ ...args, nodeOwner: args.nodeOwner || null }, job),
+  )
     .catch((err) => {
       job.public = { ...job.public, status: 'needs_attention', error: redactSecrets(String(err.message || err)) }
     })
@@ -108,7 +111,7 @@ export function startSlotMigration(args) {
 }
 
 async function runMigration(args, job) {
-  const { projectRoot, id, body, routing, proxyPool, watchdog, poolScheduler, ops = {} } = args
+  const { projectRoot, id, body, routing, proxyPool, watchdog, poolScheduler, nodeOwner = null, ops = {} } = args
   const preflight = ops.preflight || preflightMigration
   const power = ops.powerOn || powerOnSlot
   const wait = ops.wait || sleep
@@ -144,6 +147,8 @@ async function runMigration(args, job) {
       machine: structuredClone(vm.machine),
       runtime: structuredClone(vm.runtime || {}),
       status: vm.status,
+      owner_user_id: vm.owner_user_id ?? null,
+      origin: vm.origin ?? null,
     }
     job.public = { ...job.public, ...plan.summary, phase: 'draining' }
     // Journal + maintenance hold are one atomic record write: no restart gap.
@@ -169,10 +174,13 @@ async function runMigration(args, job) {
     }
     update({ phase: 'switching' })
     await (ops.publish || publishMigrationTree)(plan)
+    // 机器归属跟着集群标签走：目标节点绑定了 manager 就改归它；未绑定则保持原归属。
+    const targetOwner = nodeOwner?.(request.targetNodeId) || null
     patchVmRecord(projectRoot, id, (record) => ({
       node_id: request.targetNodeId,
       machine: { ...record.machine, memory: request.memory },
       runtime: {},
+      ...(targetOwner ? { owner_user_id: targetOwner, origin: VM_ORIGIN.adminAssigned } : {}),
     }))
     update({ phase: 'starting' })
     await boot()
