@@ -53,7 +53,6 @@ test('risk-audit and request-level codes never change the slot state', () => {
     ErrorCode.THIRD_PARTY_CLIENT,
     'invalid_request',
     'entitlement_required',
-    'signature_repairable',
     'http_404',
     'wrap_connection_error',
     'worker_transport_failure',

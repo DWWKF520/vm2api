@@ -1,11 +1,9 @@
 import {
   classifyUpstreamResult,
   isFableModel,
-  repairAnthropicRequest,
   shouldContinue,
 } from './upstream-error-policy.mjs'
 import { listQuotaFromHeaders } from './quota-window.mjs'
-import { flattenSearchResultHistory, searchHistoryFingerprint } from '../protocol/request-rectifier.mjs'
 import { MIN_THINKING_BUDGET } from '../protocol/thinking.mjs'
 import {
   CLIENT_POOL_BUSY_MESSAGE,
@@ -26,11 +24,8 @@ import { resolveOfficialCcInference } from '../vm/slot-engine.mjs'
 import { attachFailureDecision, AttemptCoordinator } from './unit-decision.mjs'
 import { SOFT_COOLDOWN_REASONS } from './pool-scheduler.mjs'
 import { PoisonRequestGuard } from './poison-request-guard.mjs'
+import { inferRateLimitWindow } from './rate-limit-service.mjs'
 
-// Seat wait for the one-shot repair hop when the rejected hop already spent the deadline.
-const REPAIR_HOP_WAIT_MS = 30_000
-const SEARCH_REPAIR_IDLE_MS = 60 * 60 * 1000
-const SEARCH_REPAIR_LIMIT = 512
 
 // A slot whose kernel is healthy but whose inference keeps hanging trips the
 // timeout circuit again right after the watchdog clears it. The first trip
@@ -115,7 +110,6 @@ const DEFAULTS = {
   max_same_account_retries: 1,
   same_account_retry_delay_ms: 500,
   same_account_retry_max_hop_ms: 10_000,
-  signature_repair: false,
   // A conversation that already had a session pin when the request arrived
   // stays on the account its first attempt ran on: a failed attempt retries
   // that account or returns its error, it never replays the transcript on
@@ -131,11 +125,6 @@ const DEFAULTS = {
 
 function clone(value) {
   return structuredClone(value)
-}
-
-function searchRepairKey(stickyKey, model, selected) {
-  if (!stickyKey || !selected?.accountId || !selected?.vmId) return null
-  return JSON.stringify([stickyKey, selected.accountId, selected.vmId, model, credentialStamp(selected)])
 }
 
 function usageOf(result) {
@@ -296,10 +285,6 @@ function priorAuth401Stamp(selected) {
   return selected?.vm?.claude?.oauth_401_generation ?? selected?.state?.worker_status?.oauth_401_generation ?? null
 }
 
-function signatureRepairEnabled(config) {
-  return config.signature_repair === true
-}
-
 function selectedUsage(selected, accountQuota = null) {
   const account = selected?.account || accountQuota?.repo?.get?.(selected?.accountId)
   const unified = account?.unified
@@ -310,18 +295,16 @@ function selectedUsage(selected, accountQuota = null) {
 function classifyAttempt(
   result,
   selected,
-  { model, requestBody, repaired, oauth401CooldownMs, signatureRepair },
+  { model, requestBody, oauth401CooldownMs },
   accountQuota = null,
 ) {
   return classifyUpstreamResult(result, {
     model,
     requestBody,
-    repaired,
     hasRefresh: selectedHasRefresh(selected),
     oauth401CooldownMs,
     credentialGeneration: credentialStamp(selected),
     priorAuth401Generation: priorAuth401Stamp(selected),
-    signatureRepair,
     usage: selectedUsage(selected, accountQuota),
   })
 }
@@ -662,7 +645,6 @@ export class FailoverRunner {
     this.onFableSuccess = onFableSuccess
     this.onSchedulePause = onSchedulePause
     this.sessionTails = new Map()
-    this.searchRepairs = new Map()
     this.poisonGuard = new PoisonRequestGuard()
     this.applyPoisonConfig()
   }
@@ -991,19 +973,7 @@ export class FailoverRunner {
     }
     let lastResult = null
     let lastPolicy = null
-    let repaired = false
-    let repairPolicy = null
-    // The repaired body is the known fix and has not been sent yet; a slow
-    // rejected hop (a 400 can take minutes on a long transcript) must not
-    // turn it into the client's error. Bounded: repair is one-shot.
-    let repairPending = false
     let requestBody = clone(canonicalBody)
-    let searchRepair = null
-    let searchFingerprint
-    const fingerprint = () => {
-      if (searchFingerprint === undefined) searchFingerprint = searchHistoryFingerprint(canonicalBody)
-      return searchFingerprint
-    }
     // A unit that just failed replayably waits behind every other free seat.
     let avoid = null
     // keep_session_home: the continuing conversation's account for this
@@ -1072,7 +1042,7 @@ export class FailoverRunner {
       if (signal?.aborted || isClientCancelledResult(lastResult)) {
         return { ...clientCancelledResult(lastResult || {}), via: 'pool-failover', ...attribution() }
       }
-      if (!repairPending && Date.now() >= deadline) {
+      if (Date.now() >= deadline) {
         return preferLastResult(
           lastResult,
           lastPolicy,
@@ -1098,7 +1068,7 @@ export class FailoverRunner {
           excluded: sizeRefused.length ? new Set([...excluded, ...sizeRefused.map((r) => r.vmId)]) : excluded,
           spilled,
           signal,
-          deadline: repairPending ? Math.max(deadline, Date.now() + REPAIR_HOP_WAIT_MS) : deadline,
+          deadline,
           pinVmId,
           familyVmId,
           rootSessionId,
@@ -1225,7 +1195,6 @@ export class FailoverRunner {
           }
           return preferLastResult(lastResult, lastPolicy, exhausted, attribution())
         }
-        repairPending = false
         snapshotPins()
         const attemptStickyBound = pinBaseline.get(stickyKey) || null
         lastSelected = selected
@@ -1248,27 +1217,16 @@ export class FailoverRunner {
           schedulingMs: selected.schedulingMs,
         })
         attemptStarted = started
-        const repairKey = searchRepairKey(stickyKey, model, selected)
-        const hint = this.searchRepairs.get(repairKey)
-        if (hint && hint.expiresAt <= Date.now()) this.searchRepairs.delete(repairKey)
-        const knownSearchRepair = hint && hint.expiresAt > Date.now() && hint.fingerprint === fingerprint()
-        const attemptBody = knownSearchRepair ? flattenSearchResultHistory(requestBody) : requestBody
+        const attemptResetGenerations = this.scheduler?.accountQuota?.resetGenerations?.(selected.accountId) || null
         const prepared =
           typeof applyAttempt === 'function'
-            ? await applyAttempt(clone(attemptBody), selected, {
+            ? await applyAttempt(clone(requestBody), selected, {
                 attemptNo,
-                repaired,
-                // Assemblers may rebuild from caller input for each selected
-                // slot. Replay the same repairs on that freshly rendered body.
-                repairs: [
-                  ...(knownSearchRepair ? [{ action: 'repair-and-retry', reason: 'search_repairable' }] : []),
-                  ...(repairPolicy ? [repairPolicy] : []),
-                ],
                 attemptStartedAt: attemptStarted,
                 freshSlot,
                 stickyBound: attemptStickyBound,
               })
-            : clone(attemptBody)
+            : clone(requestBody)
         if (signal?.aborted) {
           noteHop({ upstreamExecutions: 0 })
           throw Object.assign(new Error('Request cancelled'), { code: 'request_cancelled' })
@@ -1305,7 +1263,13 @@ export class FailoverRunner {
           },
         })
         noteHop(result)
-        if (result) result.committed = result.committed || committed
+        if (result) {
+          result.committed = result.committed || committed
+          if (result.attemptStartedAt == null) result.attemptStartedAt = attemptStarted
+          if (result.attemptResetGenerations == null && attemptResetGenerations) {
+            result.attemptResetGenerations = attemptResetGenerations
+          }
+        }
         adoptProviderResponseHeaders(result)
         if (signal?.aborted || isClientCancelledResult(result)) {
           this.attemptsRepo?.complete?.(requestId, attemptNo, {
@@ -1328,9 +1292,7 @@ export class FailoverRunner {
               {
                 model,
                 requestBody,
-                repaired,
-                oauth401CooldownMs: this.config.oauth_401_cooldown_ms,
-                signatureRepair: signatureRepairEnabled(this.config) || attemptMeta?.foreignThinking === true,
+                            oauth401CooldownMs: this.config.oauth_401_cooldown_ms,
               },
               this.scheduler?.accountQuota,
             )
@@ -1367,11 +1329,6 @@ export class FailoverRunner {
             policy = attachFailureDecision({ scope: 'request', action: 'stop', reason: 'rate_limited_request' })
           }
         }
-        if (knownSearchRepair && policy.reason === 'search_repairable') {
-          // Repeating the identical flatten cannot fix a second rejection.
-          this.searchRepairs.delete(repairKey)
-          policy = { ...policy, action: 'stop' }
-        }
         // The rate limit service is the sole writer of rate_limit_reset_at / overload_until.
         const hardBlock =
           !result?.committed && !pinVmId
@@ -1380,9 +1337,30 @@ export class FailoverRunner {
                 vmId: selected.vmId,
                 result,
                 policy,
+                requestStartedAt: attemptStarted,
+                resetGenerations: attemptResetGenerations,
               }) || null
             : null
-        if (hardBlock?.until && policy.action === 'continue-and-cooldown' && policy.scope === 'account') {
+        let preResetRateLimitIgnored = hardBlock?.ignored === true
+        if (
+          !preResetRateLimitIgnored &&
+          !this.rateLimitService &&
+          !result?.committed &&
+          !pinVmId &&
+          policy.action === 'continue-and-cooldown' &&
+          (policy.reason === 'account_quota_exhausted' || policy.reason === 'fable_rate_limited') &&
+          this.scheduler?.accountQuota?.isPreResetResponse
+        ) {
+          const targetWindow =
+            policy.reason === 'fable_rate_limited' ? '7d_oi' : inferRateLimitWindow(result, Date.now())
+          preResetRateLimitIgnored = !!this.scheduler.accountQuota.isPreResetResponse(selected.accountId, targetWindow, {
+            requestStartedAt: attemptStarted,
+            resetGenerations: attemptResetGenerations,
+          })
+        }
+        if (preResetRateLimitIgnored && policy.action === 'continue-and-cooldown') {
+          policy = { ...policy, action: 'continue', cooldownUntil: null }
+        } else if (hardBlock?.until && policy.action === 'continue-and-cooldown' && policy.scope === 'account') {
           policy = { ...policy, cooldownUntil: hardBlock.until }
         }
 
@@ -1443,16 +1421,6 @@ export class FailoverRunner {
         }
         if (verifiedSuccess(result)) {
           this.poisonGuard.recordSuccess(stickyKey, { vmId: selected.vmId, body: canonicalBody })
-          if (repairKey && (knownSearchRepair || searchRepair?.key === repairKey)) {
-            this.searchRepairs.delete(repairKey)
-            while (this.searchRepairs.size >= SEARCH_REPAIR_LIMIT) {
-              this.searchRepairs.delete(this.searchRepairs.keys().next().value)
-            }
-            this.searchRepairs.set(repairKey, {
-              fingerprint: fingerprint(),
-              expiresAt: Date.now() + SEARCH_REPAIR_IDLE_MS,
-            })
-          }
           this.scheduler.markSuccess(selected, { workerStatus: result.workerStatus || null, countUsage })
           if (isFableModel(model) && typeof this.onFableSuccess === 'function') {
             try {
@@ -1462,39 +1430,6 @@ export class FailoverRunner {
           bindAll({ accountId: selected.accountId, vmId: selected.vmId })
           releaseStickySlots()
           return { ...result, ...attribution(), finalState: 'verified' }
-        }
-        if (policy.action === 'repair-and-retry' && !repaired && !result?.committed) {
-          let nextBody
-          try {
-            nextBody = repairAnthropicRequest(requestBody, policy)
-          } catch (repairError) {
-            if (repairError?.status === 400 && repairError?.body?.error) {
-              releaseStickySlots()
-              return {
-                ...result,
-                ok: false,
-                status: 400,
-                body: repairError.body,
-                ...attribution(),
-                finalState: 'invalid_request',
-                policy: attachFailureDecision({
-                  scope: 'request',
-                  action: 'stop',
-                  reason: repairError.body.error.code || 'invalid_request',
-                  cooldownUntil: null,
-                }),
-              }
-            }
-            throw repairError
-          }
-          repaired = true
-          repairPolicy = { action: policy.action, reason: policy.reason }
-          repairPending = true
-          if (policy.reason === 'search_repairable' && repairKey && fingerprint()) {
-            searchRepair = { key: repairKey }
-          }
-          requestBody = nextBody
-          continue
         }
         applyCooldown(this.scheduler, selected, policy, model, { diagnosticPin: !!pinVmId })
         if (policy.pauseSchedule) this.pauseUnit(selected, policy, result)
@@ -1536,6 +1471,7 @@ export class FailoverRunner {
             'image_too_large',
             'invalid_image_url',
             'invalid_kernel_request',
+            'unsupported_capability',
             'invalid_tool_schema',
             'thinking_incompatible',
           ].includes(error.body?.error?.code)
@@ -1612,9 +1548,7 @@ export class FailoverRunner {
           selected,
           {
             model,
-            repaired,
-            oauth401CooldownMs: this.config.oauth_401_cooldown_ms,
-            signatureRepair: signatureRepairEnabled(this.config),
+                    oauth401CooldownMs: this.config.oauth_401_cooldown_ms,
           },
           this.scheduler?.accountQuota,
         )

@@ -1,5 +1,3 @@
-import { canRepairAdaptiveThinking, normalizeThinkingForModel } from '../protocol/thinking.mjs'
-import { flattenSearchResultHistory, rectifyUnofficialRequestForRetry } from '../protocol/request-rectifier.mjs'
 import {
   assistantStopReason,
   assistantVisibleOutput,
@@ -31,40 +29,6 @@ export function isFableCreditsRequiredMessage(message) {
   const text = String(message || '')
   return !/\bfast (?:mode|request)/i.test(text) && FABLE_CREDITS_PATTERNS.some((pattern) => pattern.test(text))
 }
-
-const SIGNATURE_PATTERNS = [
-  /signature/i,
-  /expected[`\s].*thinking/i,
-  /cannot be modified/i,
-  /must contain thinking/i,
-  /each thinking block/i,
-]
-
-const PREFILL_PATTERNS = [
-  /conversation must (?:end|start)/i,
-  /final (?:assistant )?message/i,
-  /messages?:.*(?:end|start).*(?:user|assistant)/i,
-  /must (?:end|start) with a user/i,
-]
-
-const TOOL_PAIR_PATTERNS = [/tool_use.*tool_result/i, /tool_result.*(?:required|missing|expected)/i, /tool_use_id/i]
-
-const SCHEMA_PATTERNS = [/additionalProperties/i, /output_config/i]
-
-// Replayed search history encrypted for another account/organization.
-const SEARCH_HISTORY_PATTERNS = [/encrypted_content/i, /`?search_result`?\s+block/i, /web_search_result/i]
-
-const ADAPTIVE_PATTERNS = [/adaptive thinking/i, /thinking\.type.*adaptive/i, /does not support adaptive/i]
-
-// The upstream refuses the sampling fields themselves, not their values: a
-// relay or vendor model that rejects `temperature` outright, or one that only
-// accepts temperature=1 under thinking. Pinning the mimicry value again would
-// be refused the same way, so the retry carries no sampling at all.
-const SAMPLING_PATTERNS = [
-  /`?(?:temperature|top_p|top_k)`?\s+(?:is|are)\s+(?:deprecated|not supported)/i,
-  /`?(?:temperature|top_p|top_k)`?\s+may only be set to/i,
-  /(?:does not support|unsupported)[^.]*\b(?:temperature|top_p|top_k)\b/i,
-]
 
 const ORGANIZATION_DISABLED_PATTERNS = [
   /organization has been disabled/i,
@@ -393,12 +357,10 @@ function classifyUpstreamResultRaw(
     model = null,
     requestBody = null,
     now = Date.now(),
-    repaired = false,
     hasRefresh = null,
     oauth401CooldownMs = DEFAULT_OAUTH_401_COOLDOWN_MS,
     credentialGeneration = null,
     priorAuth401Generation = null,
-    signatureRepair = false,
     usage = null,
   } = {},
 ) {
@@ -623,86 +585,10 @@ function classifyUpstreamResultRaw(
       reason: isTimeoutFailure(workerCode, message) ? 'worker_timeout' : 'worker_transport_failure',
     })
   }
-  if (status === 400) {
-    if (code === 'invalid_kernel_request' || code === 'thinking_incompatible') {
-      return {
-        scope: 'request',
-        action: 'stop',
-        reason: code === 'thinking_incompatible' ? 'thinking_incompatible' : 'invalid_request',
-        cooldownUntil: null,
-      }
-    }
-    const hay = `${code} ${message}`
-    // Default off. Turning this on drops thinking history and retries, so the
-    // client sees 200 and never learns the upstream rejected the signature.
-    // Probe / forged signatures need the 400. Search / prefill / tool-pair
-    // / schema / adaptive repairs are independent of this switch.
-    if (!repaired && signatureRepair && SIGNATURE_PATTERNS.some((pattern) => pattern.test(hay))) {
-      return {
-        scope: 'request',
-        action: 'repair-and-retry',
-        reason: 'signature_repairable',
-        cooldownUntil: null,
-      }
-    }
-    if (!repaired && SEARCH_HISTORY_PATTERNS.some((pattern) => pattern.test(hay))) {
-      return {
-        scope: 'request',
-        action: 'repair-and-retry',
-        reason: 'search_repairable',
-        cooldownUntil: null,
-      }
-    }
-    if (!repaired && PREFILL_PATTERNS.some((pattern) => pattern.test(hay))) {
-      return {
-        scope: 'request',
-        action: 'repair-and-retry',
-        reason: 'prefill_repairable',
-        cooldownUntil: null,
-      }
-    }
-    if (!repaired && TOOL_PAIR_PATTERNS.some((pattern) => pattern.test(hay))) {
-      return {
-        scope: 'request',
-        action: 'repair-and-retry',
-        reason: 'tool_pair_repairable',
-        cooldownUntil: null,
-      }
-    }
-    if (!repaired && SCHEMA_PATTERNS.some((pattern) => pattern.test(hay))) {
-      return {
-        scope: 'request',
-        action: 'repair-and-retry',
-        reason: 'schema_repairable',
-        cooldownUntil: null,
-      }
-    }
-    if (!repaired && SAMPLING_PATTERNS.some((pattern) => pattern.test(hay))) {
-      return {
-        scope: 'request',
-        action: 'repair-and-retry',
-        reason: 'sampling_repairable',
-        cooldownUntil: null,
-      }
-    }
-    if (!repaired && ADAPTIVE_PATTERNS.some((pattern) => pattern.test(hay))) {
-      if (requestBody && !canRepairAdaptiveThinking(requestBody, model)) {
-        return {
-          scope: 'request',
-          action: 'stop',
-          reason: 'thinking_incompatible',
-          cooldownUntil: null,
-        }
-      }
-      return {
-        scope: 'request',
-        action: 'repair-and-retry',
-        reason: 'thinking_repairable',
-        cooldownUntil: null,
-      }
-    }
+  // The gateway forwards caller parameters as sent, so a 400 is the caller's
+  // contract or the upstream's verdict. Never rewrite and never resend it.
+  if (status === 400)
     return { scope: 'request', action: 'stop', reason: 'invalid_request', cooldownUntil: null }
-  }
   if (status === 401) return classifyOAuth401(hasRefresh, hay)
   if (status === 403) {
     if (/<html|cloudflare|proxy/i.test(message)) {
@@ -918,70 +804,3 @@ export function normalizeModelKey(model) {
     .toLowerCase()
 }
 
-function placeholderContent(role) {
-  return [
-    {
-      type: 'text',
-      text: role === 'assistant' ? '(assistant content removed)' : '(content removed)',
-    },
-  ]
-}
-
-function rectifyMessageContent(content, role) {
-  if (!Array.isArray(content)) return content
-  const next = []
-  for (const block of content) {
-    if (!block || typeof block !== 'object') {
-      next.push(block)
-      continue
-    }
-    if (block.type === 'text' && !String(block.text || '').trim()) continue
-    if (block.type === 'thinking') {
-      const text = String(block.thinking || '').trim()
-      if (text) next.push({ type: 'text', text })
-      continue
-    }
-    if (block.type === 'redacted_thinking') continue
-    if (block.type === 'tool_result' && Array.isArray(block.content)) {
-      next.push({ ...block, content: rectifyMessageContent(block.content, role) })
-      continue
-    }
-    next.push(block)
-  }
-  return next.length ? next : placeholderContent(role)
-}
-
-/** Convert every thinking block to text and disable top-level thinking before retrying. */
-export function repairAnthropicRequest(body = {}, policy = {}) {
-  if (policy.action !== 'repair-and-retry') return body
-  const reason = String(policy.reason || '')
-  if (reason === 'prefill_repairable' || reason === 'tool_pair_repairable' || reason === 'schema_repairable') {
-    return rectifyUnofficialRequestForRetry(body)
-  }
-  if (reason === 'search_repairable') {
-    return flattenSearchResultHistory(body)
-  }
-  if (reason === 'thinking_repairable') {
-    const next = structuredClone(body)
-    normalizeThinkingForModel(next)
-    return next
-  }
-  // Sampling is owned by the outbound assembly, which rebuilds from caller input
-  // after this repair runs; `dropSampling` there strips the fields. Removing them
-  // here would only be refilled, and falling through would drop thinking as well.
-  if (reason === 'sampling_repairable') return body
-  const out = structuredClone(body)
-  if (out.thinking) delete out.thinking
-  if (Array.isArray(out.context_management?.edits)) {
-    const edits = out.context_management.edits.filter((edit) => edit?.type !== 'clear_thinking_20251015')
-    if (edits.length) out.context_management.edits = edits
-    else delete out.context_management.edits
-  }
-  if (Array.isArray(out.messages)) {
-    out.messages = out.messages.map((message) => {
-      if (!Array.isArray(message?.content)) return message
-      return { ...message, content: rectifyMessageContent(message.content, message.role) }
-    })
-  }
-  return out
-}

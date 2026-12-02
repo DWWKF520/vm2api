@@ -1,24 +1,24 @@
-import { REASONING_EFFORTS, reasoningEffortOf } from './log-fields.mjs'
-
-import { BETA_THINKING_DISPLAY_UPDATES } from './claude-code-betas.mjs'
+import { REASONING_EFFORTS, firstNonEmptyEffort, isEmptyEffortValue, reasoningEffortOf } from './log-fields.mjs'
 
 import {
   normalizeThinkingByPolicy,
   getCapabilities,
-  getModelEntry,
   getModelParams,
-  hasForcedToolChoice,
-  requiredAdaptiveThinking,
   canRepairAdaptiveThinking,
   clampEnabledThinkingBudget,
   resolvePlatformThinkingBudget,
   MIN_THINKING_BUDGET,
 } from './model-policy.mjs'
-import { anthropicContentIsEmpty, mergeConsecutiveAnthropicMessages, messageHasTurnControls } from './sanitize.mjs'
+import {
+  anthropicContentIsEmpty,
+  mergeConsecutiveAnthropicMessages,
+  messageHasTurnControls,
+  stripEmptyEffort,
+} from './sanitize.mjs'
 
 export { canRepairAdaptiveThinking, clampEnabledThinkingBudget, resolvePlatformThinkingBudget, MIN_THINKING_BUDGET }
 
-/** `routing.compatibility.thinking_display`：缺省 summarized，显式 passthrough 才保留调用方的值。 */
+/** Kept for routing validation; display is caller-owned on the wire either way. */
 export const THINKING_DISPLAY_MODES = ['summarized', 'passthrough']
 
 export function thinkingDisplayMode(routing) {
@@ -29,12 +29,9 @@ export function thinkingDisplayMode(routing) {
 }
 
 /**
- * OpenAI reasoning <-> Claude thinking mapping + model-aware normalize.
- * Official (Aug 2026):
- *   Adaptive: Opus 4.6+, Sonnet 4.6+, Opus 4.7/4.8/5, Sonnet 5, Fable 5, Mythos
- *   Manual enabled+budget only: Haiku 4.5, Sonnet/Opus 4.5 and earlier
- *   OAuth: Claude 5 / Fable / Opus 4.7+ keep thinking.enabled as-is.
- * Client RikkaHub etc. send adaptive even on Haiku -> 400; convert only there.
+ * OpenAI reasoning <-> Claude thinking mapping.
+ * Caller thinking is forwarded as sent; only an omitted field falls back to a
+ * model default, and the upstream owns whether the combination is accepted.
  */
 
 const EFFORT_TO_BUDGET = {
@@ -46,16 +43,14 @@ const EFFORT_TO_BUDGET = {
   max: 32768,
 }
 
-const DEFAULT_FALLBACK_BUDGET = 4096
-
 export function openaiReasoningToClaudeThinking(body) {
-  let effort = body.reasoning_effort
-  if (!effort && body.reasoning && typeof body.reasoning === 'object') {
-    effort = body.reasoning.effort
-  }
-  if (!effort) return null
+  const effort = firstNonEmptyEffort(
+    body?.reasoning_effort,
+    body?.reasoning && typeof body.reasoning === 'object' ? body.reasoning.effort : undefined,
+  )
+  if (effort === undefined) return null
 
-  const e = String(effort).toLowerCase()
+  const e = String(effort).trim().toLowerCase()
   if (e === 'none' || e === 'off') {
     return { type: 'disabled' }
   }
@@ -102,134 +97,32 @@ export function modelSupportsAdaptiveThinking(model = '') {
   return false
 }
 
-/**
- * Normalize body.thinking for the target model (mutates body).
- * - adaptive on unsupported (Haiku / 4.5) -> enabled + budget (keep thinking intent)
- * - enabled is kept on Claude 5 / Fable / Opus 4.7+ (OAuth passthrough)
- */
+/** Caller thinking is the wire contract; only a body that omitted it gets a model default. */
 export function normalizeThinkingForModel(body = {}) {
-  // Prefer model-policy matrix; fall back to hardcoded heuristics if policy unavailable
   try {
     return normalizeThinkingByPolicy(body)
   } catch (error) {
     if (error?.code === 'thinking_incompatible') throw error
     /* fall through */
   }
-  if (!body || typeof body !== 'object') return body
-  const thinking = body.thinking
-  if (!thinking || typeof thinking !== 'object') return body
-  const model = body.model || ''
-  const type = String(thinking.type || '').toLowerCase()
-
-  if (type === 'adaptive' && !modelSupportsAdaptiveThinking(model)) {
-    const explicitBudget = Number(thinking.budget_tokens)
-    const budget =
-      Number.isFinite(explicitBudget) && explicitBudget > 0
-        ? explicitBudget
-        : resolvePlatformThinkingBudget(body, DEFAULT_FALLBACK_BUDGET)
-    body.thinking = { type: 'enabled', budget_tokens: budget }
-    return clampEnabledThinkingBudget(body)
-  }
-
-  return clampEnabledThinkingBudget(body)
+  return body
 }
 
-const OFFICIAL_THINKING_DISPLAY = 'omitted'
-
-/** TUI sends `updates` and its beta. `--print` / sdk-cli omits the display token's pair and sends `omitted`. */
-export function officialThinkingDisplay(entrypoint = 'sdk-cli') {
-  return entrypoint === 'cli' ? 'updates' : OFFICIAL_THINKING_DISPLAY
+/** Display is caller-owned: the outbound body keeps whatever the caller sent. */
+export function downgradeUngatedThinkingDisplay(body = {}) {
+  return body
 }
 
-function betaHeaderHas(header, token) {
-  if (!header || !token) return false
-  return String(header)
-    .split(',')
-    .map((part) => part.trim())
-    .includes(token)
+export function applyThinkingDisplay(body) {
+  return body
 }
 
-/**
- * `updates` requires thinking-display-updates-2026-08-18.
- * Rebuilt setup-token and mimicry headers omit that token, and upstream then
- * 400s unless display is summarized or omitted. Keep `updates` only when the
- * outbound header still declares the beta.
- */
-export function downgradeUngatedThinkingDisplay(body = {}, anthropicBetaHeader = '') {
-  if (!body || typeof body !== 'object') return body
-  const thinking = body.thinking
-  if (!thinking || typeof thinking !== 'object') return body
-  if (
-    String(thinking.display ?? '')
-      .trim()
-      .toLowerCase() !== 'updates'
-  )
-    return body
-  if (betaHeaderHas(anthropicBetaHeader, BETA_THINKING_DISPLAY_UPDATES)) return body
-  return { ...body, thinking: { ...thinking, display: OFFICIAL_THINKING_DISPLAY } }
-}
-
-const HIDDEN_THINKING_DISPLAYS = new Set(['omitted', 'updates'])
-
-/**
- * `summarized` (the default) asks for a readable summary whenever the caller
- * turned thinking on but hid it: explicit `omitted` or `updates`, no display
- * at all, or no display on a model whose default is `omitted`. Other values
- * and `disabled` stay untouched. `passthrough` sends the caller's choice.
- * Never mutates the input.
- */
-export function applyThinkingDisplay(body, mode) {
-  if (mode !== 'summarized' || !body || typeof body !== 'object') return body
-  const thinking = body.thinking
-  if (!thinking || typeof thinking !== 'object') return body
-  const type = String(thinking.type || '')
-    .trim()
-    .toLowerCase()
-  if (type !== 'adaptive' && type !== 'enabled') return body
-  const display = String(thinking.display ?? '')
-    .trim()
-    .toLowerCase()
-  if (display === 'summarized') return body
-  const hidden = HIDDEN_THINKING_DISPLAYS.has(display)
-  const unset = !display
-  if (!hidden && !unset) return body
-  return { ...body, thinking: { ...thinking, display: 'summarized' } }
-}
-
-function thinkingNeedsOfficialDisplay(thinking) {
-  if (!thinking || typeof thinking !== 'object') return false
-  const type = String(thinking.type || '').toLowerCase()
-  if (type !== 'adaptive' && type !== 'enabled') return false
-  const display = thinking.display
-  return display == null || String(display).trim() === ''
-}
-
-function supportsAdaptiveDefault(model) {
-  const entry = getModelEntry(model)
-  return entry._heuristic ? modelSupportsAdaptiveThinking(model) : entry.capabilities.supports_adaptive === true
-}
-
-/** Official 2.1.241 unofficial fill: missing thinking → adaptive+omitted; missing display only → omitted. Never overwrite caller display. Forced tool_choice cannot carry adaptive thinking, so a third-party omit stays omitted. */
+/** A missing thinking field is filled from the model default, never a caller value. */
 export function ensureUnofficialAdaptiveThinking(body = {}) {
-  if (!body || typeof body !== 'object') return body
-  if (body.thinking == null) {
-    if (hasForcedToolChoice(body) || !supportsAdaptiveDefault(body.model)) return body
-    return { ...body, thinking: { type: 'adaptive', display: OFFICIAL_THINKING_DISPLAY } }
-  }
-  if (!thinkingNeedsOfficialDisplay(body.thinking)) return body
-  return { ...body, thinking: { ...body.thinking, display: OFFICIAL_THINKING_DISPLAY } }
+  return body
 }
-/** Native fill must be explicit because the CLI supplies its own default for omitted thinking. */
-export function ensureOfficialPrintThinking(body = {}, entrypoint = 'sdk-cli') {
-  if (!body || typeof body !== 'object') return body
-  const required = requiredAdaptiveThinking(body)
-  if (required) return { ...body, thinking: { display: officialThinkingDisplay(entrypoint), ...required } }
-  if (body.thinking != null) return body
-  if (hasForcedToolChoice(body)) {
-    return getCapabilities(body.model).requires_adaptive === true ? body : { ...body, thinking: { type: 'disabled' } }
-  }
-  if (!supportsAdaptiveDefault(body.model)) return body
-  return { ...body, thinking: { type: 'adaptive', display: officialThinkingDisplay(entrypoint) } }
+export function ensureOfficialPrintThinking(body = {}) {
+  return body
 }
 
 export function modelSupportsEffort(model = '') {
@@ -288,22 +181,32 @@ export function stripUnsupportedEffort(body = {}) {
   return { ...out, messages: mergeConsecutiveAnthropicMessages(messages) }
 }
 
-/** Official fill: missing output_config.effort. `default_effort: off` adds nothing. */
+/** Resolve model default effort: panel default_effort, else catalog default, else high. */
+export function resolveModelDefaultEffort(model) {
+  let configured
+  try {
+    configured = getModelParams(model)?.default_effort
+  } catch {
+    configured = undefined
+  }
+  if (configured === 'off') return 'off'
+  const normalized = typeof configured === 'string' ? configured.trim().toLowerCase() : ''
+  if (normalized) return normalized
+  return catalogEffort(model) || 'high'
+}
+
+/** Official fill: missing or empty output_config.effort. `default_effort: off` adds nothing. */
 export function ensureUnofficialEffortHigh(body = {}) {
   if (!body || typeof body !== 'object') return body
   if (!modelSupportsEffort(body.model)) return stripUnsupportedEffort(body)
-  let effort = 'high'
-  try {
-    effort = getModelParams(body.model)?.default_effort || 'high'
-  } catch {
-    effort = 'high'
+  const cleaned = stripEmptyEffort(body)
+  const effort = resolveModelDefaultEffort(cleaned.model)
+  if (effort === 'off') return cleaned
+  if (cleaned.output_config && typeof cleaned.output_config === 'object') {
+    if (!isEmptyEffortValue(cleaned.output_config.effort)) return cleaned
+    return { ...cleaned, output_config: { ...cleaned.output_config, effort } }
   }
-  if (effort === 'off') return body
-  if (body.output_config && typeof body.output_config === 'object') {
-    if (body.output_config.effort != null && body.output_config.effort !== '') return body
-    return { ...body, output_config: { ...body.output_config, effort } }
-  }
-  return { ...body, output_config: { effort } }
+  return { ...cleaned, output_config: { effort } }
 }
 
 // Same order as cli-node getDefaultEffortForModel: longer ids first.
@@ -339,14 +242,7 @@ export function loggedReasoningEffort(body) {
   const explicit = reasoningEffortOf(body)
   if (explicit) return explicit
   if (!body || typeof body !== 'object' || !modelSupportsEffort(body.model)) return null
-  let configured
-  try {
-    configured = getModelParams(body.model)?.default_effort
-  } catch {
-    configured = undefined
-  }
-  if (!configured) configured = catalogEffort(body.model) || 'high'
-  if (configured === 'off') return null
-  const effort = String(configured).trim().toLowerCase()
+  const effort = resolveModelDefaultEffort(body.model)
+  if (effort === 'off') return null
   return REASONING_EFFORTS.has(effort) ? effort : null
 }

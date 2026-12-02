@@ -8,6 +8,7 @@ import {
   callGoWorker,
   finalizeWorkerPayload,
   streamGoWorker,
+  workerEnvelope,
   workerHealth,
   usageFromSseEvent,
   isDownstreamCommitEvent,
@@ -292,11 +293,11 @@ test('cli-hop keeps the caller compact window outside settings', () => {
   assert.equal(out.body.auto_compact_window, 1000000)
 })
 
-test('setup-token cli-hop summarizes hidden thinking by default and keeps updates when passthrough', () => {
+test('setup-token cli-hop keeps caller thinking display on the envelope', () => {
   const exec = { homeDir: '', vm: { claude: { mode: 'setup-token', scope: 'user:inference' } } }
   const updates = finalizeWorkerPayload({
     body: {
-      model: 'claude-opus-5-5',
+      model: 'claude-sonnet-5-5',
       thinking: { type: 'adaptive', display: 'updates' },
       messages: [{ role: 'user', content: 'hi' }],
     },
@@ -306,8 +307,8 @@ test('setup-token cli-hop summarizes hidden thinking by default and keeps update
     cliHop: true,
   })
   assert.equal(updates.body.thinking.type, 'adaptive')
-  assert.equal(updates.body.thinking.display, 'summarized')
-  assert.ok(!updates.body.betas.includes('thinking-display-updates-2026-08-18'))
+  assert.equal(updates.body.thinking.display, 'updates')
+  assert.ok(updates.body.betas.includes('thinking-display-updates-2026-08-18'))
   assert.ok(!updates.body.betas.includes('claude-code-20250219'))
   const passed = finalizeWorkerPayload({
     body: {
@@ -325,34 +326,46 @@ test('setup-token cli-hop summarizes hidden thinking by default and keeps update
   assert.ok(passed.body.betas.includes('thinking-display-updates-2026-08-18'))
 })
 
-test('CRAG aligns sampling after resolving explicit or default thinking', () => {
+test('Opus 5.5 keeps caller thinking display and type on the worker envelope', () => {
+  const exec = { homeDir: '', vm: { claude: { mode: 'setup-token', scope: 'user:inference' } } }
+  for (const thinking of [
+    { type: 'adaptive', display: 'updates' },
+    { type: 'enabled', budget_tokens: 2048 },
+    { type: 'disabled' },
+  ]) {
+    const { body } = finalizeWorkerPayload({
+      body: { model: 'claude-opus-5-5', thinking, messages: [{ role: 'user', content: 'hi' }] },
+      reqHeaders: {},
+      exec,
+      identity: null,
+      cliHop: true,
+    })
+    assert.deepEqual(body.thinking, thinking)
+  }
+})
+
+test('CRAG forwards caller sampling regardless of thinking type', () => {
   const exec = { workerStatus: { runtime_variant: 'crag-v2', capabilities: ['generation_controls_v3'] } }
   const sampling = { temperature: 0.5, top_p: 0.9, top_k: 10 }
-  for (const [thinking, expectedType] of [
-    [undefined, 'adaptive'],
-    [{ type: 'adaptive' }, 'adaptive'],
-    [{ type: 'enabled', budget_tokens: 1024 }, 'enabled'],
-    [{ type: 'disabled' }, 'disabled'],
+  for (const thinking of [
+    undefined,
+    { type: 'adaptive' },
+    { type: 'enabled', budget_tokens: 1024 },
+    { type: 'disabled' },
   ]) {
     const { body } = finalizeWorkerPayload({
       body: {
-        model: thinking?.type === 'adaptive' || !thinking ? 'claude-opus-5-5' : 'claude-opus-4-8',
+        model: 'claude-opus-5',
         max_tokens: 2048,
         messages: [{ role: 'user', content: 'hello' }],
-        thinking,
+        ...(thinking ? { thinking } : {}),
         ...sampling,
       },
       exec,
       cliHop: true,
     })
-    assert.equal(body.thinking.type, expectedType)
-    if (expectedType === 'disabled') {
-      for (const [key, value] of Object.entries(sampling)) assert.equal(body[key], value)
-      continue
-    }
-    assert.equal(body.temperature, 1)
-    assert.equal(Object.hasOwn(body, 'top_p'), false)
-    assert.equal(Object.hasOwn(body, 'top_k'), false)
+    assert.deepEqual(body.thinking, thinking)
+    for (const [key, value] of Object.entries(sampling)) assert.equal(body[key], value)
   }
 })
 
@@ -2218,6 +2231,55 @@ unixTest('kernel preparation isolates controls without rewriting tool continuati
       assert.equal(result.transportError, false)
     }
   }
+})
+
+test('workerEnvelope falls back to body.crag_options.cache_ttl before routing default', async () => {
+  const exec = {
+    vmId: 'vm-crag',
+    vm: { id: 'vm-crag', dataplane: 'crag', crag_kernel_version: 'v2' },
+    workerStatus: {
+      runtime_variant: 'crag-v2',
+      capabilities: ['generation_controls_v3', 'linux_tui_native_queue'],
+    },
+  }
+  const routing = { compatibility: { cache_ttl: '1h' } }
+  const baseBody = {
+    model: 'claude-opus-4-6',
+    max_tokens: 128,
+    messages: [{ role: 'user', content: 'hi' }],
+  }
+
+  const fromOptions = await workerEnvelope({
+    exec,
+    cliHop: true,
+    cragPrint: true,
+    routing,
+    cacheTtl: null,
+    body: { ...baseBody, crag_options: { cache_ttl: '5m' } },
+  })
+  assert.equal(fromOptions.envelope.cache_ttl, '5m')
+  assert.equal(fromOptions.envelope.body.cache_ttl, undefined)
+  assert.equal(fromOptions.envelope.body.crag_options?.cache_ttl, '5m')
+
+  const fromBody = await workerEnvelope({
+    exec,
+    cliHop: true,
+    cragPrint: true,
+    routing,
+    cacheTtl: null,
+    body: { ...baseBody, cache_ttl: '5m', crag_options: { cache_ttl: '1h' } },
+  })
+  assert.equal(fromBody.envelope.cache_ttl, '5m')
+
+  const fromRouting = await workerEnvelope({
+    exec,
+    cliHop: true,
+    cragPrint: true,
+    routing,
+    cacheTtl: null,
+    body: baseBody,
+  })
+  assert.equal(fromRouting.envelope.cache_ttl, '1h')
 })
 
 unixTest('streamGoWorker preserves refusal details when an empty response becomes an error', async () => {

@@ -195,6 +195,103 @@ test('5.5 drops the whole signed chain after one invalid block', () => {
   )
 })
 
+test('a short caller signature is preserved only on signature-opaque models', () => {
+  const build = (model) => ({
+    model,
+    thinking: { type: 'adaptive' },
+    messages: [
+      {
+        role: 'assistant',
+        content: [
+          { type: 'thinking', thinking: 'draft', signature: 'abcd' },
+          { type: 'text', text: 'answer' },
+        ],
+      },
+    ],
+  })
+  const opaque = [
+    'claude-opus-5-5',
+    'claude-sonnet-5-5',
+    'claude-haiku-5-5',
+    'claude-fable-5',
+    'claude-fable-5-1',
+    'claude-fable-5-2',
+    'claude-mythos-5-2',
+  ]
+  const strict = ['claude-opus-5', 'claude-sonnet-5', 'claude-opus-4-8', 'claude-haiku-4-5']
+  for (const preserveThinkingBlocks of [true, false]) {
+    for (const model of opaque) {
+      const out = stripInvalidThinkingBlocks(build(model), { preserveThinkingBlocks })
+      assert.deepEqual(
+        out.messages[0].content,
+        [
+          { type: 'thinking', thinking: 'draft', signature: 'abcd' },
+          { type: 'text', text: 'answer' },
+        ],
+        `${model} preserve=${preserveThinkingBlocks}`,
+      )
+    }
+    for (const model of strict) {
+      const out = stripInvalidThinkingBlocks(build(model), { preserveThinkingBlocks })
+      assert.deepEqual(out.messages[0].content, [{ type: 'text', text: 'answer' }], `${model}`)
+    }
+  }
+  for (const signature of ['', 'skip_thought_signature_validator']) {
+    const out = stripInvalidThinkingBlocks(
+      {
+        ...build('claude-opus-5-5'),
+        messages: [{ role: 'assistant', content: [{ type: 'thinking', thinking: 'x', signature }] }],
+      },
+      { preserveThinkingBlocks: true },
+    )
+    const types = (out.messages || []).flatMap((m) => (Array.isArray(m.content) ? m.content.map((b) => b.type) : []))
+    assert.equal(types.includes('thinking'), false, `signature=${JSON.stringify(signature)}`)
+  }
+})
+
+test('redacted_thinking survives only on Claude 5.x', () => {
+  const build = (model) => ({
+    model,
+    thinking: { type: 'adaptive' },
+    messages: [
+      {
+        role: 'assistant',
+        content: [
+          { type: 'thinking', thinking: '', signature: 'sig_omitted_12345678901234567890' },
+          { type: 'redacted_thinking', data: 'encrypted' },
+          { type: 'text', text: 'answer' },
+        ],
+      },
+    ],
+  })
+  // Preserve path (first hop): any non-empty redacted block survives on 5.x.
+  for (const model of ['claude-opus-5', 'claude-opus-5-5', 'claude-fable-5-2', 'claude-mythos-5-2']) {
+    const out = stripInvalidThinkingBlocks(build(model), { preserveThinkingBlocks: true })
+    assert.deepEqual(
+      out.messages[0].content.map((b) => b.type),
+      ['thinking', 'redacted_thinking', 'text'],
+      `${model} preserve=true`,
+    )
+  }
+  const older = stripInvalidThinkingBlocks(build('claude-opus-4-8'), { preserveThinkingBlocks: true })
+  assert.deepEqual(older.messages[0].content.map((b) => b.type), ['thinking', 'text'], 'opus-4-8 preserve=true')
+
+  // Signed-chain path: redacted follows the model's chain rule, so it is kept
+  // only where the chain model accepts opaque signatures.
+  for (const model of ['claude-opus-5-5', 'claude-fable-5-2', 'claude-mythos-5-2']) {
+    const out = stripInvalidThinkingBlocks(build(model), { preserveThinkingBlocks: false })
+    assert.deepEqual(
+      out.messages[0].content.map((b) => b.type),
+      ['thinking', 'redacted_thinking', 'text'],
+      `${model} preserve=false`,
+    )
+  }
+  for (const model of ['claude-opus-5', 'claude-opus-4-8']) {
+    const out = stripInvalidThinkingBlocks(build(model), { preserveThinkingBlocks: false })
+    assert.deepEqual(out.messages[0].content.map((b) => b.type), ['thinking', 'text'], `${model} preserve=false`)
+  }
+})
+
 test('5.5 keeps a lone redacted block and a short non-dummy signature', () => {
   const kept = stripInvalidThinkingBlocks({
     model: 'claude-sonnet-5-5',
@@ -370,17 +467,17 @@ test('sanitize keeps context_management when final beta has the token', () => {
   assert.equal(kept.context_management.edits[0].type, 'clear_thinking_20251015')
 })
 
-test('OAuth defaults fill missing temperature and empty tools', () => {
+test('OAuth defaults leave missing temperature absent and fill only the tools container', () => {
   const body = prepareAnthropicRequest({
     model: 'claude-haiku-4-5-20251001',
     messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
   })
-  assert.equal(body.temperature, 1)
+  assert.equal(body.temperature, undefined)
   assert.deepEqual(body.tools, [])
   assert.equal(body.tool_choice, undefined)
 })
 
-test('thinking forces temperature=1 and drops top_p/top_k', () => {
+test('thinking keeps caller sampling values', () => {
   const body = prepareAnthropicRequest({
     model: 'claude-sonnet-5',
     thinking: { type: 'adaptive' },
@@ -389,14 +486,14 @@ test('thinking forces temperature=1 and drops top_p/top_k', () => {
     top_k: 40,
     messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
   })
-  assert.equal(body.temperature, 1)
-  assert.equal(body.top_p, undefined)
-  assert.equal(body.top_k, undefined)
+  assert.equal(body.temperature, 0)
+  assert.equal(body.top_p, 0.9)
+  assert.equal(body.top_k, 40)
   const left = alignSamplingWithThinking({ temperature: 0.2, messages: [] })
   assert.equal(left.temperature, 0.2)
 })
 
-test('between_tools thinking locks sampling the same way adaptive does', () => {
+test('between_tools thinking keeps caller sampling', () => {
   const body = prepareAnthropicRequest({
     model: 'claude-sonnet-5-5',
     thinking: { type: 'between_tools' },
@@ -405,12 +502,12 @@ test('between_tools thinking locks sampling the same way adaptive does', () => {
     top_k: 40,
     messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
   })
-  assert.equal(body.temperature, 1)
-  assert.equal(body.top_p, undefined)
-  assert.equal(body.top_k, undefined)
+  assert.equal(body.temperature, 0)
+  assert.equal(body.top_p, 0.5)
+  assert.equal(body.top_k, 40)
 })
 
-test('a requires_adaptive model locks sampling even with no thinking field', () => {
+test('a requires_adaptive model keeps caller sampling with no thinking field', () => {
   const body = prepareAnthropicRequest({
     model: 'claude-opus-5-5',
     temperature: 0.7,
@@ -418,37 +515,37 @@ test('a requires_adaptive model locks sampling even with no thinking field', () 
     top_k: 40,
     messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
   })
-  assert.equal(body.temperature, 1)
-  assert.equal(body.top_p, undefined)
-  assert.equal(body.top_k, undefined)
+  assert.equal(body.temperature, 0.7)
+  assert.equal(body.top_p, 0.9)
+  assert.equal(body.top_k, 40)
 })
 
-test('out-of-range sampling values are corrected, not forwarded', () => {
+test('out-of-range sampling values reach upstream unchanged', () => {
   const high = alignSamplingWithThinking({ model: 'claude-sonnet-5', temperature: 2.5, top_p: 7 })
-  assert.equal(high.temperature, 1)
-  assert.equal(high.top_p, 1)
+  assert.equal(high.temperature, 2.5)
+  assert.equal(high.top_p, 7)
   const low = alignSamplingWithThinking({ model: 'claude-sonnet-5', temperature: -1, top_p: -0.5 })
-  assert.equal(low.temperature, 0)
-  assert.equal(low.top_p, 0)
+  assert.equal(low.temperature, -1)
+  assert.equal(low.top_p, -0.5)
   const counts = alignSamplingWithThinking({ model: 'claude-sonnet-5', top_k: -1 })
-  assert.equal(counts.top_k, undefined)
-  assert.equal(alignSamplingWithThinking({ model: 'claude-sonnet-5', top_k: 12.7 }).top_k, 12)
+  assert.equal(counts.top_k, -1)
+  assert.equal(alignSamplingWithThinking({ model: 'claude-sonnet-5', top_k: 12.7 }).top_k, 12.7)
 })
 
-test('non-numeric sampling values are dropped so OAuth defaults refill them', () => {
+test('non-numeric sampling values reach upstream unchanged', () => {
   const body = prepareAnthropicRequest({
     model: 'claude-sonnet-5',
     thinking: { type: 'disabled' },
     temperature: 'abc',
     messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
   })
-  assert.equal(body.temperature, 1)
+  assert.equal(body.temperature, 'abc')
   const numeric = alignSamplingWithThinking({ model: 'claude-sonnet-5', temperature: '0.5', top_p: '0.25' })
-  assert.equal(numeric.temperature, 0.5)
-  assert.equal(numeric.top_p, 0.25)
-  const dropped = alignSamplingWithThinking({ model: 'claude-sonnet-5', temperature: null, top_p: '' })
-  assert.equal(Object.hasOwn(dropped, 'temperature'), false)
-  assert.equal(Object.hasOwn(dropped, 'top_p'), false)
+  assert.equal(numeric.temperature, '0.5')
+  assert.equal(numeric.top_p, '0.25')
+  const kept = alignSamplingWithThinking({ model: 'claude-sonnet-5', temperature: null, top_p: '' })
+  assert.equal(kept.temperature, null)
+  assert.equal(kept.top_p, '')
 })
 
 test('legal sampling survives when thinking is off', () => {
@@ -482,10 +579,10 @@ test('dropSampling keeps the OAuth defaults from refilling temperature', () => {
     max_tokens: 1024,
     messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
   })
-  assert.equal(prepareAnthropicRequest(request()).temperature, 1)
+  assert.equal(prepareAnthropicRequest(request()).temperature, 0.7)
   const dropped = prepareAnthropicRequest(request(), { dropSampling: true })
   assert.equal(Object.hasOwn(dropped, 'temperature'), false)
-  assert.equal(dropped.thinking?.type, 'adaptive')
+  assert.equal(dropped.thinking, undefined)
 })
 
 test('sanitize is a no-op when the body has no context_management', () => {
@@ -677,12 +774,9 @@ test('unofficial missing thinking/effort fills official 2.1.241 defaults', () =>
     },
     { unofficial: true },
   )
-  assert.deepEqual(body.thinking, { type: 'adaptive', display: 'omitted' })
+  assert.equal(body.thinking, undefined)
   assert.equal(body.output_config.effort, 'high')
-  assert.deepEqual(body.context_management, {
-    edits: [{ type: 'clear_thinking_20251015', keep: 'all' }],
-  })
-  assert.equal(body.context_management.applied_edits, undefined)
+  assert.equal(body.context_management, undefined)
 })
 
 test('unofficial missing context_management fills official edits default', () => {
@@ -725,7 +819,7 @@ test('unofficial Haiku without thinking does not inject context_management', () 
   assert.equal(body.context_management, undefined)
 })
 
-test('unofficial filled context_management is stripped when final beta lacks the token', () => {
+test('unofficial does not inject context_management when the caller omitted it and thinking is off', () => {
   const filled = prepareAnthropicRequest(
     {
       model: 'claude-sonnet-5',
@@ -733,12 +827,10 @@ test('unofficial filled context_management is stripped when final beta lacks the
     },
     { unofficial: true },
   )
-  assert.equal(filled.context_management.edits[0].type, 'clear_thinking_20251015')
-  const stripped = sanitizeAnthropicBodyForBetaTokens(filled, 'oauth-2025-04-20,interleaved-thinking-2025-05-14')
-  assert.equal(stripped.context_management, undefined)
+  assert.equal(filled.context_management, undefined)
 })
 
-test('unofficial fills omitted when caller thinking has no display', () => {
+test('unofficial does not fill display when caller thinking has no display', () => {
   const body = prepareAnthropicRequest(
     {
       model: 'claude-sonnet-5',
@@ -747,13 +839,18 @@ test('unofficial fills omitted when caller thinking has no display', () => {
     },
     { unofficial: true },
   )
-  assert.deepEqual(body.thinking, { type: 'adaptive', display: 'omitted' })
+  assert.deepEqual(body.thinking, { type: 'adaptive' })
 })
 
-test('beta sanitize rewrites thinking.display updates only without the gate token', () => {
+test('beta sanitize keeps caller thinking.display on every model', () => {
   const updates = { model: 'claude-opus-5-5', thinking: { type: 'adaptive', display: 'updates' } }
   const dropped = sanitizeAnthropicBodyForBetaTokens(updates, 'oauth-2025-04-20,interleaved-thinking-2025-05-14')
-  assert.deepEqual(dropped.thinking, { type: 'adaptive', display: 'omitted' })
+  assert.deepEqual(dropped.thinking, { type: 'adaptive', display: 'updates' })
+  const sonnet = sanitizeAnthropicBodyForBetaTokens(
+    { model: 'claude-sonnet-5-5', thinking: { type: 'adaptive', display: 'updates' } },
+    'oauth-2025-04-20,interleaved-thinking-2025-05-14',
+  )
+  assert.deepEqual(sonnet.thinking, { type: 'adaptive', display: 'updates' })
   const kept = sanitizeAnthropicBodyForBetaTokens(updates, 'oauth-2025-04-20,thinking-display-updates-2026-08-18')
   assert.equal(kept.thinking.display, 'updates')
   const summarized = sanitizeAnthropicBodyForBetaTokens(

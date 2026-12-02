@@ -182,6 +182,105 @@ test('a handler records the served signature and the next account replays it as 
     fs.rmSync(root, { recursive: true, force: true })
   }
 })
+
+test('thinking_owner_filter=false replays caller thinking untouched across accounts', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-thinking-off-'))
+  const owners = new ThinkingOwnerStore({ db: new DatabaseSync(':memory:') })
+  // Record SERVED under account-a and FOREIGN under account-b so the filter
+  // would rewrite both when enabled; the assertion is that it does not.
+  recordThinkingOwners(
+    { content: [{ type: 'thinking', thinking: 'served chain', signature: SERVED }] },
+    'account-a',
+    owners,
+  )
+  recordThinkingOwners(
+    { content: [{ type: 'thinking', thinking: '', signature: FOREIGN }] },
+    'account-b',
+    owners,
+  )
+  const seen = []
+  const handler = createHandleProtocol({
+    json: (_res, status) => status,
+    writeSSEHeaders() {},
+    readBody: async () =>
+      seen.length
+        ? {
+            model: 'claude-haiku-4-5',
+            messages: [
+              { role: 'user', content: 'before' },
+              {
+                role: 'assistant',
+                content: [
+                  { type: 'thinking', thinking: 'served chain', signature: SERVED },
+                  { type: 'thinking', thinking: 'foreign chain', signature: FOREIGN },
+                ],
+              },
+              { role: 'user', content: 'after' },
+            ],
+          }
+        : { model: 'claude-haiku-4-5', messages: [{ role: 'user', content: 'hello' }] },
+    requireAuth: () => true,
+    cfg: {
+      rewrite: { enabled: false },
+      intercept: { rules: [] },
+      distill: { enabled: false },
+      limits: { max_body_bytes: 1024 * 1024, upstream_timeout_ms: 2000, stream_idle_timeout_ms: 2000 },
+      paths: { data: root, project: root },
+    },
+    requestLog: { start: () => ({ request_id: 'thinking-owner-off', mode: 'normal' }), finish() {} },
+    stickyRouter: { extractPoolKey: () => null, collectPoolKeys: () => [] },
+    accountQuota: { ingestHeaders() {} },
+    apiKeyStore: { acquire: () => ({ ok: true }), release() {} },
+    apiScheduler: {},
+    apiEndpointStore: {},
+    stats: { errors: 0, requests: 0, by_route: {}, passthrough: 0, rewrite: 0, convert: 0 },
+    routingConfigPath: path.join(root, 'routing.json'),
+    routingConfig: { compatibility: {}, failover: { thinking_owner_filter: false } },
+    groupsRepo: { rateMultiplier: () => 1 },
+    thinkingOwners: owners,
+    failoverRunner: {
+      async run(opts) {
+        const selected = { vmId: 'vm-01', accountId: 'account-b', vm: { id: 'vm-01' }, exec: { homeDir: root } }
+        const prepared = await opts.applyAttempt(opts.canonicalBody, selected)
+        seen.push(prepared.body)
+        return {
+          ok: true,
+          status: 200,
+          accountId: 'account-b',
+          sawMessageStop: true,
+          body: {
+            type: 'message',
+            role: 'assistant',
+            stop_reason: 'end_turn',
+            content: [{ type: 'text', text: 'done' }],
+          },
+        }
+      },
+    },
+  })
+  const response = { headersSent: false, on() {}, once() {}, off() {}, write() {}, end() {} }
+  const req = {
+    method: 'POST',
+    url: '/v1/messages',
+    headers: { authorization: 'Bearer sk-vm-x', 'user-agent': 'claude-cli/2.1.241 (external, cli)' },
+    apiKeyKind: 'managed',
+    apiKeyRecord: { id: 'key-1' },
+    once() {},
+    off() {},
+  }
+  try {
+    await handler.handleProtocol(req, response, 'anthropic.messages', '/v1/messages')
+    await handler.handleProtocol(req, response, 'anthropic.messages', '/v1/messages')
+    const out = seen[1].messages.find((message) => message.role === 'assistant')
+    // Both blocks reach the upstream account untouched, signatures included.
+    assert.deepEqual(out.content, [
+      { type: 'thinking', thinking: 'served chain', signature: SERVED },
+      { type: 'thinking', thinking: 'foreign chain', signature: FOREIGN },
+    ])
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
 test('dropping the only signed block merges the neighbouring turns', () => {
   const owners = store()
   recordThinkingOwners({ content: [{ type: 'thinking', thinking: '', signature: FOREIGN }] }, 'account-b', owners)

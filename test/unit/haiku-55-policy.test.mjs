@@ -28,22 +28,17 @@ test('haiku 5.5 is in the panel seed and keeps forced tool choice', () => {
     thinking: { type: 'enabled', budget_tokens: 2048, display: 'omitted' },
     tool_choice: { type: 'tool', name: 'lookup' },
   })
-  assert.deepEqual(enabled.thinking, { type: 'adaptive', display: 'omitted' })
+  assert.deepEqual(enabled.thinking, { type: 'enabled', budget_tokens: 2048, display: 'omitted' })
   assert.deepEqual(enabled.tool_choice, { type: 'tool', name: 'lookup' })
 
-  const kept = applyModelRequestRules({
-    model: 'claude-haiku-5-5',
-    output_config: { effort: 'high' },
-    thinking: { type: 'disabled' },
-  })
-  assert.deepEqual(kept.thinking, { type: 'disabled' })
-
-  const blocked = applyModelRequestRules({
-    model: 'claude-haiku-5-5',
-    output_config: { effort: 'max' },
-    thinking: { type: 'disabled' },
-  })
-  assert.deepEqual(blocked.thinking, { type: 'adaptive' })
+  for (const effort of ['high', 'max']) {
+    const kept = applyModelRequestRules({
+      model: 'claude-haiku-5-5',
+      output_config: { effort },
+      thinking: { type: 'disabled' },
+    })
+    assert.deepEqual(kept.thinking, { type: 'disabled' })
+  }
 })
 
 test('loading old Haiku 5.5 seed migrates only the old 1M defaults to 100K', () => {

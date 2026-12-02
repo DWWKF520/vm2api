@@ -1,3 +1,4 @@
+import { apiKeyGateDetails } from '../admin/api-keys.mjs'
 import crypto from 'node:crypto'
 import { setTimeout as sleep } from 'node:timers/promises'
 import {
@@ -64,6 +65,10 @@ const FAILURES = {
   gemini_quota_exhausted: [429, 'The selected Gemini account quota is exhausted.'],
   gemini_inference_timeout: [504, 'The Gemini turn timed out.'],
   gemini_inference_invalid_output: [502, 'Gemini returned an unreadable response.'],
+  gemini_tool_call_required: [
+    502,
+    'Upstream completed without a required function call (functionCallingConfig.mode=ANY / tool_choice required).',
+  ],
   gemini_inference_start_failed: [503, 'Gemini could not start the turn.'],
   gemini_inference_cancelled: [499, 'The Gemini turn was cancelled.'],
   gemini_inference_output_limit: [502, 'The Gemini response exceeded the text limit.'],
@@ -76,6 +81,10 @@ const FAILURES = {
   gemini_invalid_request: [400, 'Invalid Gemini request payload.'],
   gemini_native_tty_unavailable: [503, 'No free Linux virtual console is available for CRAGGemini.'],
   gemini_native_worker_unavailable: [503, 'The CRAGGemini native worker is unavailable.'],
+  gemini_native_config_invalid: [
+    503,
+    'CRAGGemini rejected the host-generated worker configuration; align the host script and signed payload versions.',
+  ],
   gemini_native_bridge_timeout: [503, 'The CRAGGemini TUI did not connect to its native worker in time.'],
   gemini_egress_unavailable: [503, 'Gemini egress is not available.'],
   gemini_oauth_tools_missing: [503, 'Gemini OAuth runtime tools are missing.'],
@@ -99,6 +108,8 @@ const NON_CIRCUIT_FAILURES = new Set([
   'gemini_unsupported_turn',
   'gemini_invalid_request',
   'gemini_inference_tool_blocked',
+  'gemini_tool_call_required',
+  'gemini_native_config_invalid',
   'gemini_proxy_calibration_mismatch',
   'license_required',
   'license_expired',
@@ -118,7 +129,12 @@ const FAILOVER_ERRORS = new Set([
   'gemini_proxy_unavailable',
   'gemini_proxy_error',
   'gemini_native_worker_unavailable',
+  'gemini_native_bridge_timeout',
   'gemini_inference_start_failed',
+  'gemini_inference_failed',
+  'gemini_inference_timeout',
+  'gemini_inference_invalid_output',
+  'gemini_host_protocol_error',
 ])
 
 const ACCOUNT_WIDE_COOLDOWN_ERRORS = new Set([
@@ -129,6 +145,41 @@ const ACCOUNT_WIDE_COOLDOWN_ERRORS = new Set([
 ])
 
 const INELIGIBLE_STATES = new Set(['verification_required', 'location_unsupported', 'ineligible'])
+
+const CONTENT_OUTPUT_EVENTS = new Set([
+  'text',
+  'thinking',
+  'thinking_signature',
+  'text_signature',
+  'tool_call',
+  'image',
+  'search',
+  'stop',
+])
+
+function parseRetryAfterMs(rawBody, headers) {
+  const bodyMs = Number(rawBody?.retry_after_ms ?? rawBody?.retryAfterMs)
+  if (Number.isFinite(bodyMs) && bodyMs > 0) {
+    return Math.min(3_600_000, Math.max(1_000, Math.round(bodyMs)))
+  }
+  const bodySec = Number(rawBody?.retry_after ?? rawBody?.retryAfter)
+  if (Number.isFinite(bodySec) && bodySec > 0) {
+    return Math.min(3_600_000, Math.max(1_000, Math.round(bodySec * 1000)))
+  }
+  const headerVal = headers?.['retry-after'] ?? headers?.['Retry-After']
+  if (headerVal != null && headerVal !== '') {
+    const asNum = Number(headerVal)
+    if (Number.isFinite(asNum) && asNum > 0) {
+      return Math.min(3_600_000, Math.max(1_000, Math.round(asNum * 1000)))
+    }
+    const asDate = Date.parse(String(headerVal))
+    if (Number.isFinite(asDate)) {
+      const delta = asDate - Date.now()
+      if (delta > 0) return Math.min(3_600_000, Math.max(1_000, Math.round(delta)))
+    }
+  }
+  return null
+}
 
 function fail(status, code, message = FAILURES[code]?.[1] || code) {
   const error = new Error(message)
@@ -141,7 +192,14 @@ function known(error) {
   const code = error?.code
   if (typeof code === 'string' && Object.hasOwn(FAILURES, code)) {
     const [status, message] = FAILURES[code]
-    return fail(Number.isInteger(error.status) ? error.status : status, code, error.message || message)
+    const out = fail(Number.isInteger(error.status) ? error.status : status, code, error.message || message)
+    if (Number.isInteger(error.upstreamStatus)) out.upstreamStatus = error.upstreamStatus
+    if (Number.isFinite(error.retryAfterMs) && error.retryAfterMs > 0) out.retryAfterMs = error.retryAfterMs
+    if (error.retryAfter != null) out.retryAfter = error.retryAfter
+    if (error.timing) out.timing = error.timing
+    if (error.usage) out.usage = error.usage
+    if (error.details) out.details = error.details
+    return out
   }
   return null
 }
@@ -320,6 +378,22 @@ async function consumeStreamResponse(
     err.usage = result.usage
     throw err
   }
+  const requiredChoice = typeof restoreContext?.toolChoice === 'string' ? restoreContext.toolChoice : ''
+  const requiresToolCall =
+    (requiredChoice === 'required' || requiredChoice.startsWith('name:')) && (restoreContext?.toolMap?.size ?? 0) > 0
+  if (
+    requiresToolCall &&
+    result.toolCalls.length === 0 &&
+    (result.stopReason === 'stop' || (!result.sawFinish && result.text))
+  ) {
+    const message = requiredChoice.startsWith('name:')
+      ? `Upstream completed without calling required function "${requiredChoice.slice(5)}".`
+      : FAILURES.gemini_tool_call_required[1]
+    const err = fail(502, 'gemini_tool_call_required', message)
+    err.timing = timing.snapshot()
+    err.usage = result.usage
+    throw err
+  }
   if (!result.sawFinish) {
     timing.observe({ type: 'message_stop' }, now())
   }
@@ -352,10 +426,13 @@ export function createGeminiScheduler({
   getEnvOwner = null,
   cragSubscription = null,
   getRoutingConfig = null,
+  attemptsRepo = null,
+  getAttemptsRepo = null,
   quotaCooldownMs = null,
   accountCooldownMs = null,
   now = () => Date.now(),
 }) {
+  const resolveAttemptsRepo = () => (typeof getAttemptsRepo === 'function' ? getAttemptsRepo() : attemptsRepo) || null
   const envOwnerOf = (envId) => {
     if (typeof getEnvOwner === 'function') return getEnvOwner(envId) ?? null
     if (geminiOwnersRepo?.getOwner) return geminiOwnersRepo.getOwner(envId) ?? null
@@ -573,23 +650,27 @@ export function createGeminiScheduler({
     return reserve(balancedOrdered)
   }
 
-  function activeCooldownUntil(account, upstreamModel, quotaGroup, ts) {
-    let until = proactiveCooldownUntil(account, upstreamModel, quotaGroup, ts)
+  function activeCooldownState(account, upstreamModel, quotaGroup, ts) {
+    const proactiveUntil = proactiveCooldownUntil(account, upstreamModel, quotaGroup, ts)
+    let accountUntil = 0
     const accUntil = accountCooldowns.get(account.id) || 0
-    if (accUntil > ts) until = Math.max(until, accUntil)
+    if (accUntil > ts) accountUntil = accUntil
     else if (accUntil) accountCooldowns.delete(account.id)
 
+    let reactiveQuotaUntil = 0
     const grpKey = `${account.id}:${quotaGroup}`
     const grpUntil = groupCooldowns.get(grpKey) || 0
-    if (grpUntil > ts) until = Math.max(until, grpUntil)
+    if (grpUntil > ts) reactiveQuotaUntil = Math.max(reactiveQuotaUntil, grpUntil)
     else if (grpUntil) groupCooldowns.delete(grpKey)
 
     const mdlKey = `${account.id}:${upstreamModel}`
     const mdlUntil = modelCooldowns.get(mdlKey) || 0
-    if (mdlUntil > ts) until = Math.max(until, mdlUntil)
+    if (mdlUntil > ts) reactiveQuotaUntil = Math.max(reactiveQuotaUntil, mdlUntil)
     else if (mdlUntil) modelCooldowns.delete(mdlKey)
 
-    return until
+    const hardUntil = Math.max(proactiveUntil, accountUntil)
+    const cooldownUntil = Math.max(hardUntil, reactiveQuotaUntil)
+    return { cooldownUntil, hardUntil, reactiveQuotaUntil }
   }
 
   function recordFailureCooldown(accountId, upstreamModel, quotaGroup, failure, ts) {
@@ -604,20 +685,22 @@ export function createGeminiScheduler({
           ? failure.retryAfterMs
           : effectiveQuotaCooldown
       const until = ts + retryMs
-      groupCooldowns.set(
-        `${accountId}:${quotaGroup}`,
-        Math.max(groupCooldowns.get(`${accountId}:${quotaGroup}`) || 0, until),
-      )
+      // Scope reactive 429 cooldown to the specific upstream model so a single
+      // model's capacity/RPM 429 does not poison healthy sibling models on the
+      // same account. Proactive 0% bucket exhaustion in `account.quota_groups`
+      // still enforces group-wide cooldowns via `proactiveCooldownUntil`.
       modelCooldowns.set(
         `${accountId}:${upstreamModel}`,
         Math.max(modelCooldowns.get(`${accountId}:${upstreamModel}`) || 0, until),
       )
-      return
+      return until
     }
     if (ACCOUNT_WIDE_COOLDOWN_ERRORS.has(code)) {
       const until = ts + effectiveAccountCooldown
       accountCooldowns.set(accountId, Math.max(accountCooldowns.get(accountId) || 0, until))
+      return until
     }
+    return 0
   }
 
   function clearCooldownOnSuccess(accountId, upstreamModel, quotaGroup) {
@@ -805,7 +888,13 @@ export function createGeminiScheduler({
     }) {
       const turnStartedAt = Number.isFinite(startedAt) ? startedAt : now()
       const gate = apiKeyStore?.acquire?.(apiKeyRecord)
-      if (gate && !gate.ok) throw fail(gate.status || 429, gate.code, gate.message)
+      if (gate && !gate.ok) {
+        const err = fail(gate.status || 429, gate.code, gate.message)
+        const details = apiKeyGateDetails(gate)
+        if (details) err.details = details
+        if (gate.retry_after != null) err.retryAfter = gate.retry_after
+        throw err
+      }
       const allowUnprefixed = allowUnprefixedNonGemini ?? apiKeyRecord?.group_type !== 'all'
       const excluded = new Set()
       let reservation = null
@@ -817,8 +906,11 @@ export function createGeminiScheduler({
       let lastAccountId = null
       let lastAuthMethod = null
       let lastUpstreamModel = null
+      let lastConversationId = null
       let lastTiming = null
       let lastUsage = null
+      const attemptRecords = []
+      const attemptsRepoRef = resolveAttemptsRepo()
       const attachAttemptMeta = (err) => {
         if (!err || typeof err !== 'object') return err
         if (err.attemptCount == null) err.attemptCount = attempts
@@ -828,8 +920,10 @@ export function createGeminiScheduler({
         if (err.accountId == null && lastAccountId) err.accountId = lastAccountId
         if (err.authMethod == null && lastAuthMethod) err.authMethod = lastAuthMethod
         if (err.upstreamModel == null && lastUpstreamModel) err.upstreamModel = lastUpstreamModel
+        if (err.conversationId == null && lastConversationId) err.conversationId = lastConversationId
         if (err.timing == null && lastTiming) err.timing = lastTiming
         if (err.usage == null && lastUsage) err.usage = lastUsage
+        if (err.attempts == null && attemptRecords.length) err.attempts = attemptRecords
         return err
       }
 
@@ -906,7 +1000,7 @@ export function createGeminiScheduler({
             ? Math.max(1, (policy.failover.max_account_switches ?? 3) + 1)
             : capableAccounts.length
         const scored = capableAccounts.map(({ account, resolved }) => {
-          const until = activeCooldownUntil(account, resolved.upstreamModel, resolved.quotaGroup, ts)
+          const cd = activeCooldownState(account, resolved.upstreamModel, resolved.quotaGroup, ts)
           const effectiveMaxConc = normalizeConcurrency(
             account.max_concurrency,
             policy.pool.max_concurrency_per_account,
@@ -914,7 +1008,9 @@ export function createGeminiScheduler({
           return {
             account,
             resolved,
-            cooldownUntil: until,
+            cooldownUntil: cd.cooldownUntil,
+            hardUntil: cd.hardUntil,
+            reactiveQuotaUntil: cd.reactiveQuotaUntil,
             candidate: {
               accountId: `gemini:${account.id}`,
               vmId: `gemini:${account.id}`,
@@ -931,30 +1027,94 @@ export function createGeminiScheduler({
           }
         })
         const uncooled = scored.filter((item) => item.cooldownUntil === 0)
-        // Prefer uncooled accounts; if every account is currently in cooldown, fall back to
-        // probing the earliest-expiring one so single-account pools and post-reset slots recover.
-        const activeList = uncooled.length ? uncooled : [...scored].sort((a, b) => a.cooldownUntil - b.cooldownUntil)
-        const candidates = activeList.map((item) => item.candidate)
-        const resolvedByAccountId = new Map(activeList.map((item) => [item.candidate.accountId, item.resolved]))
+        const reactiveQuotaCooled = scored
+          .filter((item) => item.hardUntil === 0 && item.reactiveQuotaUntil > 0)
+          .sort((a, b) => a.reactiveQuotaUntil - b.reactiveQuotaUntil)
+        const hardCooled = scored.filter((item) => item.hardUntil > 0).sort((a, b) => a.cooldownUntil - b.cooldownUntil)
+        // Tier 1: uncooled accounts (always tried first with policy strategy + sticky affinity).
+        // Tier 2: reactive short-cooldown (429) accounts ordered by earliest expiry, used ONLY
+        // when all Tier 1 accounts fail (never touches proactively-exhausted 0% or ineligible
+        // accounts unless every account is hard-cooled).
+        const primaryItems = uncooled.length ? uncooled : reactiveQuotaCooled.length ? reactiveQuotaCooled : hardCooled
+        const fallbackItems = uncooled.length ? reactiveQuotaCooled : []
+        const allItems = [...primaryItems, ...fallbackItems]
+        const primaryCandidates = primaryItems.map((item) => item.candidate)
+        const fallbackCandidates = fallbackItems.map((item) => item.candidate)
+        const totalCandidates = allItems.length
+        const resolvedByAccountId = new Map(allItems.map((item) => [item.candidate.accountId, item.resolved]))
 
         let lastError = null
-        while (excluded.size < candidates.length && attempts < maxAttempts) {
+        while (excluded.size < totalCandidates && attempts < maxAttempts) {
           signal?.throwIfAborted()
-          const grant = pickCandidateWithPolicy(candidates, excluded, {
-            strategy: policy.pool.strategy,
-            stickyAccountId,
-          })
+          let fromFallback = false
+          let grant = null
+          if (uncooled.length) {
+            grant = pickCandidateWithPolicy(primaryCandidates, excluded, {
+              strategy: policy.pool.strategy,
+              stickyAccountId,
+            })
+          } else {
+            // Preserve earliest-expiry order across cooled candidates instead of letting
+            // balanced/lastUsed sorting lock every probe onto the same account sequence.
+            for (const candidate of primaryCandidates) {
+              if (excluded.has(candidate.accountId)) continue
+              const probeGrant = pickCandidateWithPolicy([candidate], excluded, {
+                strategy: 'balanced',
+                stickyAccountId: null,
+              })
+              if (probeGrant?.selected) {
+                grant = probeGrant
+                break
+              }
+            }
+          }
+          if (!grant?.selected && fallbackCandidates.length) {
+            for (const candidate of fallbackCandidates) {
+              if (excluded.has(candidate.accountId)) continue
+              const fb = pickCandidateWithPolicy([candidate], excluded, {
+                strategy: 'balanced',
+                stickyAccountId: null,
+              })
+              if (fb?.selected) {
+                grant = fb
+                fromFallback = true
+                break
+              }
+            }
+          }
           if (!grant?.selected) break
           attempts += 1
+          const attemptStartedAt = now()
           reservation = grant.reservation
           const id = grant.selected.accountId.slice('gemini:'.length)
           const resolved = resolvedByAccountId.get(grant.selected.accountId)
           selected = { ...grant.selected, id, resolved }
+          poolScheduler?.lastUsed?.set?.(selected.accountId, attemptStartedAt)
           lastAccountId = id
           lastAuthMethod = selected.authMethod || 'oauth'
           lastUpstreamModel = resolved.upstreamModel
           lastUpstreamStatus = null
           let emittedOutput = false
+          let attemptConversationId = null
+          const selectionReason = fromFallback
+            ? 'cooldown_fallback'
+            : !uncooled.length
+              ? 'all_cooled_probe'
+              : stickyAccountId === id && attempts === 1
+                ? 'sticky'
+                : attempts > 1
+                  ? 'failover'
+                  : policy.pool.strategy || 'balanced'
+          try {
+            attemptsRepoRef?.begin?.({
+              requestId,
+              attemptNo: attempts,
+              vmId: selected.vmId,
+              accountId: selected.accountId,
+              model: resolved.publicId,
+              selectionReason,
+            })
+          } catch {}
 
           try {
             const envOwner = envOwnerOf(id)
@@ -1005,6 +1165,8 @@ export function createGeminiScheduler({
                 )
               }
             }
+            attemptConversationId = outboundConversationId
+            if (outboundConversationId) lastConversationId = outboundConversationId
             const rawOutboundBody = targetBodyFor
               ? targetBodyFor(target, {
                   upstreamModel: resolved.upstreamModel,
@@ -1084,7 +1246,18 @@ export function createGeminiScheduler({
                           : res.statusCode === 404
                             ? 'gemini_model_unavailable'
                             : 'gemini_inference_failed'
-                  throw fail(res.statusCode || FAILURES[errCode][0], errCode, errBody?.message || FAILURES[errCode][1])
+                  const err = fail(
+                    res.statusCode || FAILURES[errCode][0],
+                    errCode,
+                    errBody?.message || FAILURES[errCode][1],
+                  )
+                  if (Number.isInteger(res.statusCode)) err.upstreamStatus = res.statusCode
+                  const retryAfterMs = parseRetryAfterMs(errBody, res.headers)
+                  if (retryAfterMs != null) {
+                    err.retryAfterMs = retryAfterMs
+                    err.retryAfter = Math.ceil(retryAfterMs / 1000)
+                  }
+                  throw err
                 }
               }
             } else {
@@ -1131,8 +1304,12 @@ export function createGeminiScheduler({
                   }
                 },
                 onEvent: (event) => {
-                  if (event && event.kind !== 'error') emittedOutput = true
-                  onEvent?.(event)
+                  const committed = onEvent?.(event)
+                  if (typeof committed === 'boolean') {
+                    if (committed) emittedOutput = true
+                  } else if (event && CONTENT_OUTPUT_EVENTS.has(event.kind)) {
+                    emittedOutput = true
+                  }
                 },
               })
               activeInfer = null
@@ -1201,20 +1378,54 @@ export function createGeminiScheduler({
                 ? collected.meta.conversationId
                 : outboundConversationId
             const finishedAt = now()
+            const attemptLatencyMs = Math.max(0, finishedAt - attemptStartedAt)
+            if (reportedConvId) lastConversationId = reportedConvId
             recordStickyAccount(effectiveStickyKey, id, reportedConvId, policy, finishedAt, attemptUsedConversationIds)
             recordToolContinuation(id, collected, finishedAt, continuationCallIds, effectiveStickyKey)
             recordAccountUsage(apiKeyRecord, resolved.publicId, collected.usage || {})
             poolScheduler?.unitCircuit?.recordSuccess?.(selected.accountId)
             poolScheduler?.lastUsed?.set?.(selected.accountId, finishedAt)
+            const reportedModel =
+              typeof collected.reportedModel === 'string' && collected.reportedModel.trim()
+                ? collected.reportedModel.trim()
+                : null
+            try {
+              attemptsRepoRef?.complete?.(requestId, attempts, {
+                upstreamStatus: lastUpstreamStatus ?? 200,
+                errorScope: null,
+                action: 'ok',
+                cooldownUntil: null,
+                downstreamCommitted: true,
+                terminalState: 'verified',
+                usage: collected.usage || null,
+                ttftMs: collected.timing?.ttftMs ?? null,
+                latencyMs: attemptLatencyMs,
+              })
+            } catch {}
+            attemptRecords.push({
+              attempt_no: attempts,
+              account_id: id,
+              vm_id: selected.vmId,
+              upstream_model: reportedModel || resolved.upstreamModel,
+              ...(reportedConvId ? { conversation_id: reportedConvId } : {}),
+              selection_reason: selectionReason,
+              upstream_status: lastUpstreamStatus ?? 200,
+              error_code: null,
+              action: 'ok',
+              latency_ms: attemptLatencyMs,
+            })
             return {
               ...collected,
               account_id: id,
               auth_method: authMethod,
               model: resolved.publicId,
-              upstream_model: resolved.upstreamModel,
+              dispatched_model: resolved.upstreamModel,
+              response_model: reportedModel,
+              upstream_model: reportedModel || resolved.upstreamModel,
               provider: resolved.provider,
               quota_group: resolved.quotaGroup,
               attempt_count: attempts,
+              attempts: attemptRecords,
               upstream_status: lastUpstreamStatus ?? 200,
               ...(reportedConvId ? { conversation_id: reportedConvId } : {}),
             }
@@ -1236,14 +1447,48 @@ export function createGeminiScheduler({
 
             if (error?.timing) lastTiming = error.timing
             if (error?.usage) lastUsage = error.usage
-            const failure = attachAttemptMeta(known(error) || error)
+            const failedAt = now()
+            const attemptLatencyMs = Math.max(0, failedAt - attemptStartedAt)
+            const failure = known(error) || error
             const failureCode = failure?.code
             const cancelled = signal?.aborted || failure?.name === 'AbortError' || failureCode === 'ABORT_ERR'
+            const attemptUpstreamStatus = Number.isInteger(failure?.upstreamStatus)
+              ? failure.upstreamStatus
+              : Number.isInteger(lastUpstreamStatus)
+                ? lastUpstreamStatus
+                : Number.isInteger(failure?.status)
+                  ? failure.status
+                  : null
 
             if (cancelled) {
+              try {
+                attemptsRepoRef?.complete?.(requestId, attempts, {
+                  upstreamStatus: attemptUpstreamStatus,
+                  errorScope: 'request',
+                  action: 'stop',
+                  cooldownUntil: null,
+                  downstreamCommitted: emittedOutput,
+                  terminalState: 'cancelled',
+                  usage: error?.usage || null,
+                  ttftMs: error?.timing?.ttftMs ?? null,
+                  latencyMs: attemptLatencyMs,
+                })
+              } catch {}
+              attemptRecords.push({
+                attempt_no: attempts,
+                account_id: id,
+                vm_id: selected.vmId,
+                upstream_model: resolved.upstreamModel,
+                ...(attemptConversationId ? { conversation_id: attemptConversationId } : {}),
+                selection_reason: selectionReason,
+                upstream_status: attemptUpstreamStatus,
+                error_code: 'gemini_inference_cancelled',
+                action: 'stop',
+                latency_ms: attemptLatencyMs,
+              })
               poolScheduler?.unitCircuit?.releaseProbe?.(selected.accountId)
               selected = null
-              throw failure
+              throw attachAttemptMeta(failure)
             }
 
             if (NON_CIRCUIT_FAILURES.has(failureCode)) {
@@ -1252,15 +1497,57 @@ export function createGeminiScheduler({
               poolScheduler?.unitCircuit?.recordFailure?.(selected.accountId)
             }
 
-            recordFailureCooldown(id, resolved.upstreamModel, resolved.quotaGroup, failure, now())
-            lastError = failure
+            const cooldownUntilMs = recordFailureCooldown(
+              id,
+              resolved.upstreamModel,
+              resolved.quotaGroup,
+              failure,
+              failedAt,
+            )
             excluded.add(selected.accountId)
+            const willFailover =
+              !emittedOutput &&
+              FAILOVER_ERRORS.has(failureCode) &&
+              excluded.size < totalCandidates &&
+              attempts < maxAttempts
+            const errorScope = ACCOUNT_WIDE_COOLDOWN_ERRORS.has(failureCode)
+              ? 'account'
+              : failureCode === 'gemini_quota_exhausted'
+                ? 'quota'
+                : 'upstream'
+            const action = willFailover ? 'failover' : 'stop'
+            try {
+              attemptsRepoRef?.complete?.(requestId, attempts, {
+                upstreamStatus: attemptUpstreamStatus,
+                errorScope,
+                action,
+                cooldownUntil: cooldownUntilMs > 0 ? new Date(cooldownUntilMs).toISOString() : null,
+                downstreamCommitted: emittedOutput,
+                terminalState: willFailover ? 'failed_retryable' : 'failed',
+                usage: error?.usage || null,
+                ttftMs: error?.timing?.ttftMs ?? null,
+                latencyMs: attemptLatencyMs,
+              })
+            } catch {}
+            attemptRecords.push({
+              attempt_no: attempts,
+              account_id: id,
+              vm_id: selected.vmId,
+              upstream_model: resolved.upstreamModel,
+              ...(attemptConversationId ? { conversation_id: attemptConversationId } : {}),
+              selection_reason: selectionReason,
+              upstream_status: attemptUpstreamStatus,
+              error_code: failureCode || 'gemini_inference_failed',
+              action,
+              latency_ms: attemptLatencyMs,
+            })
+            lastError = attachAttemptMeta(failure)
             selected = null
 
-            if (!emittedOutput && FAILOVER_ERRORS.has(failureCode) && excluded.size < candidates.length) {
+            if (willFailover) {
               continue
             }
-            throw failure
+            throw lastError
           }
         }
 
@@ -1305,12 +1592,16 @@ export function createGeminiScheduler({
         account_id: result.account_id,
         auth_method: result.auth_method,
         model: result.model,
+        dispatched_model: result.dispatched_model ?? null,
+        response_model: result.response_model ?? null,
         upstream_model: result.upstream_model,
         stopReason: result.stopReason,
         searches: result.searches,
         attempt_count: result.attempt_count,
+        attempts: result.attempts,
         upstream_status: result.upstream_status,
         timing: result.timing,
+        ...(result.conversation_id ? { conversation_id: result.conversation_id } : {}),
       }
     },
   }

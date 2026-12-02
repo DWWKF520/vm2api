@@ -14,6 +14,7 @@
  */
 import crypto from 'node:crypto'
 import { isClientStream } from './convert.mjs'
+import { firstNonEmptyEffort, isEmptyEffortValue } from './log-fields.mjs'
 import { buildAnthropicSseError } from './stream-truncation.mjs'
 
 export const SKIP_THOUGHT_SIGNATURE = 'skip_thought_signature_validator'
@@ -1394,7 +1395,7 @@ function parseGeminiNativeInbound(rawBody, { routeModel, routeStream }) {
     }
     if (isPlainObject(gc.thinkingConfig)) {
       const tc = gc.thinkingConfig
-      const effort = tc.thinkingLevel
+      const effort = !isEmptyEffortValue(tc.thinkingLevel)
         ? normalizeEffort(tc.thinkingLevel)
         : typeof tc.thinkingBudget === 'number'
           ? effortFromBudget(tc.thinkingBudget)
@@ -1718,7 +1719,9 @@ function parseOpenAIChatInbound(body, { headers }) {
   const googleTc = isPlainObject(body.extra_body?.google?.thinking_config)
     ? body.extra_body.google.thinking_config
     : null
-  const effort = normalizeEffort(googleTc?.thinking_level ?? body.reasoning_effort ?? body.reasoning?.effort)
+  const effort = normalizeEffort(
+    firstNonEmptyEffort(googleTc?.thinking_level, body.reasoning_effort, body.reasoning?.effort),
+  )
   if (body.reasoning?.summary === 'none' || googleTc?.include_thoughts === false || effort === 'none') {
     hideThinking = true
   }
@@ -2204,7 +2207,7 @@ function parseOpenAIResponsesInbound(body, { headers }) {
 
   let thinking = null
   let hideThinking = false
-  const effort = normalizeEffort(body.reasoning?.effort ?? body.reasoning_effort)
+  const effort = normalizeEffort(firstNonEmptyEffort(body.reasoning?.effort, body.reasoning_effort))
   if (body.reasoning?.summary === 'none' || body.reasoning?.generate_summary === 'none' || effort === 'none') {
     hideThinking = true
   }
@@ -3232,22 +3235,6 @@ export function buildGeminiRequest(ir, { target = 'gemini', model = ir.model } =
   }
 
   if (ag) {
-    // CRAGGemini carries no safetySettings, and this branch returns without ever
-    // setting the field. Dropping a populated one silently answers as though the
-    // caller's safety policy had been applied, which is the one outcome they cannot
-    // detect: say so instead and name the way out. An empty array asks for nothing,
-    // so it keeps falling through (#1703).
-    //
-    // The plain-text host transport already reports this through `unsupportedFields`
-    // (scheduler.mjs), but that path only guards turns it cannot carry at all; the
-    // main inference path reached here with no word to the caller.
-    if (Array.isArray(ir.safetySettings) && ir.safetySettings.length > 0) {
-      throw makeProtocolError(
-        400,
-        'gemini_unsupported_turn',
-        'CRAGGemini cannot apply safetySettings; omit the field or use a Gemini API key environment.',
-      )
-    }
     // CRAGGemini minimal tool forwarding:
     // - `toolChoice === 'none'` omits both `tools` and `toolConfig` so native `agy` never registers unused tools.
     // - Supports combining `functionDeclarations` with allowed native Google tools (`googleSearch`, `urlContext`).
@@ -3590,6 +3577,7 @@ export function parseGeminiSseFrame(frame) {
  */
 export function createGeminiEventDecoder({ fallbackModel = '' } = {}) {
   let started = false
+  let reportedModel = null
   let sawTool = false
   let stopped = false
   let searched = false
@@ -3616,17 +3604,24 @@ export function createGeminiEventDecoder({ fallbackModel = '' } = {}) {
     if (!isPlainObject(chunk)) return
     const usage = mergeRawUsage(chunk.usageMetadata ?? chunk.usage_metadata)
     if (usage) latestUsage = usage
+    const chunkModel =
+      typeof chunk.modelVersion === 'string' && chunk.modelVersion.trim() ? chunk.modelVersion.trim() : null
     if (!started) {
       started = true
+      if (chunkModel) reportedModel = chunkModel
       emit({
         kind: 'start',
         responseId:
           typeof chunk.responseId === 'string' && chunk.responseId ? chunk.responseId : `resp_${randomHex(10)}`,
-        model: typeof chunk.modelVersion === 'string' && chunk.modelVersion ? chunk.modelVersion : fallbackModel,
+        model: chunkModel || fallbackModel,
+        ...(chunkModel ? { reportedModel: chunkModel } : {}),
         usage: latestUsage
           ? { input_tokens: latestUsage.input_tokens, cache_read_tokens: latestUsage.cache_read_tokens }
           : null,
       })
+    } else if (chunkModel && chunkModel !== reportedModel) {
+      reportedModel = chunkModel
+      emit({ kind: 'model', model: chunkModel, reportedModel: chunkModel })
     }
     const effectiveMeta = meta || (isPlainObject(chunk.craggeminiMeta) ? chunk.craggeminiMeta : null)
     if (effectiveMeta) {
@@ -4036,6 +4031,7 @@ export function createGeminiRestoreTransform(
 export function createGeminiCollector({ fallbackModel = '' } = {}) {
   let id = `resp_${randomHex(10)}`
   let model = fallbackModel
+  let reportedModel = null
   const parts = []
   let stopReason = 'stop'
   let finishReason = 'STOP'
@@ -4053,7 +4049,12 @@ export function createGeminiCollector({ fallbackModel = '' } = {}) {
         case 'start':
           if (event.responseId) id = event.responseId
           if (event.model) model = event.model
+          if (event.reportedModel) reportedModel = event.reportedModel
           if (event.usage && !usage) usage = { ...event.usage, output_tokens: 0, total_tokens: 0 }
+          break
+        case 'model':
+          if (event.model) model = event.model
+          if (event.reportedModel) reportedModel = event.reportedModel
           break
         case 'meta':
           meta = {
@@ -4134,6 +4135,7 @@ export function createGeminiCollector({ fallbackModel = '' } = {}) {
       return {
         id,
         model,
+        reportedModel,
         parts,
         text,
         thinking,
@@ -4441,7 +4443,8 @@ export function renderGeminiProtocolResponse(
   }
 }
 
-export function formatGeminiProtocolError(protocol, status, code, message) {
+export function formatGeminiProtocolError(protocol, status, code, message, details = null) {
+  const hasDetails = Boolean(details && typeof details === 'object' && Object.keys(details).length)
   if (protocol === 'gemini') {
     const grpcStatus =
       status === 400
@@ -4454,17 +4457,25 @@ export function formatGeminiProtocolError(protocol, status, code, message) {
               ? 'NOT_FOUND'
               : status === 409
                 ? 'ABORTED'
-                : status === 429
+                : status === 402 || status === 429
                   ? 'RESOURCE_EXHAUSTED'
                   : status === 504
                     ? 'DEADLINE_EXCEEDED'
                     : 'UNAVAILABLE'
+    const info = { '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason: code }
+    if (hasDetails) {
+      const metadata = {}
+      for (const [k, v] of Object.entries(details)) {
+        if (v != null) metadata[k] = String(v)
+      }
+      if (Object.keys(metadata).length) info.metadata = metadata
+    }
     return {
       error: {
         code: status,
         message,
         status: grpcStatus,
-        details: [{ '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason: code }],
+        details: [info],
       },
     }
   }
@@ -4475,15 +4486,20 @@ export function formatGeminiProtocolError(protocol, status, code, message) {
         ? 'permission_error'
         : status === 404
           ? 'not_found_error'
-          : status === 429
-            ? 'rate_limit_error'
-            : status >= 500
-              ? 'api_error'
-              : 'invalid_request_error'
+          : code === 'api_key_quota_exhausted'
+            ? 'quota_error'
+            : code === 'api_key_rate_limit' ||
+                code === 'api_key_concurrency_limit' ||
+                code === 'user_concurrency_limit' ||
+                status === 429
+              ? 'rate_limit_error'
+              : status >= 500
+                ? 'api_error'
+                : 'invalid_request_error'
   if (protocol === 'anthropic') {
-    return { type: 'error', error: { type, message, code } }
+    return { type: 'error', error: hasDetails ? { type, message, code, details } : { type, message, code } }
   }
-  return { error: { type, code, message } }
+  return { error: hasDetails ? { type, code, message, details } : { type, code, message } }
 }
 
 export function formatGeminiProtocolStreamError(protocol, status, code, message) {
@@ -4538,6 +4554,10 @@ export function createGeminiProtocolStreamEncoder(
           if (event.responseId) resolvedId = event.responseId
           return ''
         }
+        if (event.kind === 'model') {
+          if (event.model) resolvedModel = event.model
+          return ''
+        }
         if (event.kind === 'thinking') return emitChunk([{ text: event.text, thought: true }])
         if (event.kind === 'thinking_signature') {
           return emitChunk([{ text: '', thought: true, thoughtSignature: event.signature }])
@@ -4590,6 +4610,10 @@ export function createGeminiProtocolStreamEncoder(
         collector.push(event)
         if (event.kind === 'start') {
           started = true
+          if (event.model) resolvedModel = event.model
+          return ''
+        }
+        if (event.kind === 'model') {
           if (event.model) resolvedModel = event.model
           return ''
         }
@@ -4695,6 +4719,10 @@ export function createGeminiProtocolStreamEncoder(
         if (event.kind === 'start') {
           if (event.model) resolvedModel = event.model
           return ensureStart(event.usage)
+        }
+        if (event.kind === 'model') {
+          if (event.model) resolvedModel = event.model
+          return ''
         }
         if (event.kind === 'thinking') {
           let out = ensureStart()
@@ -4827,6 +4855,10 @@ export function createGeminiProtocolStreamEncoder(
       if (event.kind === 'start') {
         if (event.model) resolvedModel = event.model
         return ensureStart()
+      }
+      if (event.kind === 'model') {
+        if (event.model) resolvedModel = event.model
+        return ''
       }
       if (event.kind === 'thinking') {
         let out = ensureStart() + closeText()

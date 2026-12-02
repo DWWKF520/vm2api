@@ -13,7 +13,7 @@ import {
 } from '../../src/lib/identity/crs-persona.mjs'
 import { CRS_OFFICIAL_AGENT_PROMPT } from '../../src/lib/identity/official-cc-system-2.1.241.mjs'
 
-test('CLI zero preserves caller TTLs against a different platform default', () => {
+test('CLI zero preserves explicit caller TTLs and fills omitted TTLs from platform default', () => {
   for (const controls of [
     [{ type: 'ephemeral', ttl: '1h' }],
     [{ type: 'ephemeral', ttl: '5m' }],
@@ -33,7 +33,7 @@ test('CLI zero preserves caller TTLs against a different platform default', () =
       const body = prepareCliHopBody(input, { personaPreset: 'zero', cacheTtl })
       assert.deepEqual(
         body.system.map((block) => block.cache_control),
-        controls,
+        controls.map((control) => (control.ttl ? control : { ...control, ttl: cacheTtl })),
       )
     }
     assert.deepEqual(input, before)
@@ -199,7 +199,7 @@ test('prepareCliHopBody applies display but leaves model policy and sampling to 
     context_management: { edits: [] },
     messages: [{ role: 'user', content: 'hello' }],
   })
-  assert.deepEqual(body.thinking, { type: 'adaptive', display: 'summarized' })
+  assert.deepEqual(body.thinking, { type: 'adaptive' })
   assert.equal(body.output_config, undefined)
   assert.deepEqual(body.context_management, { edits: [] })
   assert.equal(body.temperature, 0.2)
@@ -239,7 +239,7 @@ test('prepareCliHopBody strips unsigned dummy and short thinking history', () =>
       { role: 'user', content: 'again' },
     ],
   })
-  assert.deepEqual(body.thinking, { type: 'adaptive', display: 'summarized' })
+  assert.deepEqual(body.thinking, { type: 'adaptive' })
   assert.equal(body.temperature, undefined)
   assert.deepEqual(body.messages[1].content, [
     { type: 'thinking', thinking: 'keep-me', signature: 'sig_real_1234567890abcdef' },

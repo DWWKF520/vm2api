@@ -105,7 +105,8 @@
     "stream_idle_timeout_ms": 180000,
     "queue_keepalive_delay_ms": 60000,
     "session_queue_timeout_ms": 900000,
-    "eager_tool_streaming": true
+    "eager_tool_streaming": true,
+    "thinking_owner_filter": false
   },
   "websocket": {
     "enabled": true

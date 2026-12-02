@@ -435,12 +435,12 @@ test('cli-hop worker envelope keeps the empty effort control and required beta',
   assert.ok(out.body.betas.includes(BETA_EFFORT))
 })
 
-test('Haiku 5.5 disabled+max at message-level still becomes adaptive', () => {
-  const blocked = applyModelRequestRules({
+test('Haiku 5.5 disabled+max at message-level stays disabled for upstream judgement', () => {
+  const kept = applyModelRequestRules({
     model: 'claude-haiku-5-5',
     thinking: { type: 'disabled' },
     output_config: { effort: 'high' },
     messages: [{ role: 'system', content: [], output_config: { effort: 'max' } }],
   })
-  assert.deepEqual(blocked.thinking, { type: 'adaptive' })
+  assert.deepEqual(kept.thinking, { type: 'disabled' })
 })

@@ -962,10 +962,7 @@ test('Gemini public handler strips safetySettings for CRAGGemini and captures de
       url: '/v1beta/models/gemini-4-neon-high:streamGenerateContent',
       body: {
         contents: [{ role: 'user', parts: [{ text: 'hello' }] }],
-        // An empty array asks for nothing, so it travels inbound, is recorded by the
-        // debug capture, and is still omitted outbound. A populated one is refused
-        // instead of dropped — asserted right below.
-        safetySettings: [],
+        safetySettings: [{ category: 'HARM_CATEGORY_HATE_SPEECH', threshold: 'BLOCK_NONE' }],
         cachedContent: 'cachedContents/test-1',
       },
     }),
@@ -976,25 +973,9 @@ test('Gemini public handler strips safetySettings for CRAGGemini and captures de
   assert.equal('safetySettings' in capturedInferBody, false)
   assert.equal('cachedContent' in capturedInferBody, false)
   assert.equal(logEvents.length, 1)
-  assert.equal(logEvents[0].inbound_body?.safetySettings?.length, 0)
+  assert.equal(logEvents[0].inbound_body?.safetySettings?.length, 1)
   assert.equal(logEvents[0].outbound_body_source, 'craggemini')
   assert.equal('safetySettings' in (logEvents[0].outbound_body || {}), false)
-
-  // A safety policy CRAGGemini cannot apply is reported, not silently discarded.
-  const refused = makeRes()
-  await handler(
-    makeReq({
-      method: 'POST',
-      url: '/v1beta/models/gemini-4-neon-high:streamGenerateContent',
-      body: {
-        contents: [{ role: 'user', parts: [{ text: 'hello' }] }],
-        safetySettings: [{ category: 'HARM_CATEGORY_HATE_SPEECH', threshold: 'BLOCK_NONE' }],
-      },
-    }),
-    refused,
-  )
-  assert.equal(refused.statusCode, 400)
-  assert.match(JSON.stringify(refused.jsonBody()), /safetySettings/)
 })
 
 test('CRAGGemini end-to-end 4-protocol parity, early-stop cancel, and tool-continuation sticky conversation_id', async () => {
@@ -1643,4 +1624,637 @@ test('CRAGGemini suspended MCP tool continuation remints conversation_id and cle
   const t3Call = calls[calls.length - 1]
   assert.equal(t3Call.id, 'env-b', 'follow-up turn after tool failover must stay sticky on env-b')
   assert.equal(t3Call.convId, envBConvId, 'follow-up turn on env-b must resume envBConvId')
+})
+
+test('Gemini mode=ANY rejects plain-text STOP without functionCall while keeping AUTO and valid ANY calls working (#1732)', async () => {
+  const hostPayloads = []
+  let nextChunks = []
+  let circuitFailures = 0
+  let circuitProbesReleased = 0
+
+  const scheduler = createGeminiScheduler({
+    callHost: async (op) => {
+      if (op === 'list') {
+        return {
+          payload_state: 'installed',
+          environments: [
+            {
+              id: 'env-any-1',
+              proxy_id: 'px-1',
+              auth_state: 'authorized',
+              auth_method: 'oauth',
+              models_discovered: true,
+              models: ['gemini-4-hydrogen-high'],
+              capabilities: [...FULL_GEMINI_CAPABILITIES],
+            },
+          ],
+        }
+      }
+      if (op === 'get') return { id: 'env-any-1', proxy_id: 'px-1', auth_method: 'oauth' }
+      throw new Error(`unexpected op ${op}`)
+    },
+    callHostStream: async (_op, payload) => {
+      hostPayloads.push(payload)
+      return sseResponse(nextChunks)
+    },
+    resolveProxy: () => 'socks5h://192.0.2.10:1080',
+    poolScheduler: {
+      inflight: new Map(),
+      reserveExternalCandidates: (list) => ({ selected: list[0], reservation: { release() {} } }),
+      unitCircuit: {
+        recordSuccess() {},
+        recordFailure() {
+          circuitFailures += 1
+        },
+        releaseProbe() {
+          circuitProbesReleased += 1
+        },
+      },
+      lastUsed: new Map(),
+    },
+  })
+
+  const logs = []
+  const handler = createGeminiPublicHandler({
+    json: jsonResponder,
+    readBody: async (r) => r.body || {},
+    scheduler,
+    requestLog: {
+      start: () => ({ request_id: `req-${logs.length + 1}` }),
+      finish: (_ctx, extra) => logs.push(extra),
+    },
+  })
+
+  const tools = [
+    {
+      functionDeclarations: [
+        {
+          name: 'reply',
+          parameters: {
+            type: 'OBJECT',
+            properties: { content: { type: 'STRING' } },
+            required: ['content'],
+          },
+        },
+        {
+          name: 'tool_search',
+          parameters: { type: 'OBJECT', properties: { q: { type: 'STRING' } } },
+        },
+      ],
+    },
+  ]
+
+  const callRoute = async (url, body) => {
+    const req = makeReq({ url, body, groupType: 'gemini' })
+    const res = makeRes()
+    await handler(req, res)
+    return res
+  }
+
+  // 1. Streaming ANY (with allowedFunctionNames) + plain-text STOP -> SSE error frame, NO normal STOP.
+  nextChunks = [
+    `data: ${JSON.stringify({
+      candidates: [{ content: { role: 'model', parts: [{ text: 'plain text only' }] }, finishReason: 'STOP' }],
+    })}\n\n`,
+  ]
+  const r1 = await callRoute('/v1beta/models/gemini-4-hydrogen-high:streamGenerateContent?alt=sse', {
+    contents: [{ role: 'user', parts: [{ text: 'Call reply.' }] }],
+    tools: [{ functionDeclarations: [tools[0].functionDeclarations[0]] }],
+    toolConfig: { functionCallingConfig: { mode: 'ANY', allowedFunctionNames: ['reply'] } },
+  })
+  assert.equal(hostPayloads[0].body.toolConfig.functionCallingConfig.mode, 'ANY')
+  assert.deepEqual(hostPayloads[0].body.toolConfig.functionCallingConfig.allowedFunctionNames, ['reply'])
+  assert.doesNotMatch(r1.bodyText(), /"finishReason"\s*:\s*"STOP"/)
+  assert.match(r1.bodyText(), /gemini_tool_call_required/)
+  assert.equal(logs.at(-1).error_code, 'gemini_tool_call_required')
+  assert.equal(logs.at(-1).final_state, 'failed')
+
+  // 2. Streaming ANY (without allowedFunctionNames) + plain-text STOP -> SSE error frame, NO normal STOP.
+  const r2 = await callRoute('/v1beta/models/gemini-4-hydrogen-high:streamGenerateContent?alt=sse', {
+    contents: [{ role: 'user', parts: [{ text: 'Call any tool.' }] }],
+    tools,
+    toolConfig: { functionCallingConfig: { mode: 'ANY' } },
+  })
+  assert.equal(hostPayloads[1].body.toolConfig.functionCallingConfig.mode, 'ANY')
+  assert.doesNotMatch(r2.bodyText(), /"finishReason"\s*:\s*"STOP"/)
+  assert.match(r2.bodyText(), /gemini_tool_call_required/)
+
+  // 3. Non-streaming generateContent ANY + plain-text STOP -> HTTP 502 error.
+  const r3 = await callRoute('/v1beta/models/gemini-4-hydrogen-high:generateContent', {
+    contents: [{ role: 'user', parts: [{ text: 'Call reply.' }] }],
+    tools: [{ functionDeclarations: [tools[0].functionDeclarations[0]] }],
+    toolConfig: { functionCallingConfig: { mode: 'ANY', allowedFunctionNames: ['reply'] } },
+  })
+  assert.equal(r3.statusCode, 502)
+  assert.equal(r3.jsonBody().error.details[0].reason, 'gemini_tool_call_required')
+  assert.equal(logs.at(-1).final_state, 'failed')
+
+  // 4. ANY + disallowed functionCall filtered out by restoreTransform -> 0 allowed tool calls -> error.
+  nextChunks = [
+    `data: ${JSON.stringify({
+      candidates: [
+        {
+          content: { role: 'model', parts: [{ functionCall: { name: 'tool_search', args: { q: 'x' } } }] },
+          finishReason: 'STOP',
+        },
+      ],
+    })}\n\n`,
+  ]
+  const r4 = await callRoute('/v1beta/models/gemini-4-hydrogen-high:generateContent', {
+    contents: [{ role: 'user', parts: [{ text: 'Call reply only.' }] }],
+    tools,
+    toolConfig: { functionCallingConfig: { mode: 'ANY', allowedFunctionNames: ['reply'] } },
+  })
+  assert.equal(r4.statusCode, 502)
+  assert.equal(r4.jsonBody().error.details[0].reason, 'gemini_tool_call_required')
+
+  // Contract violations must NOT trip the account's infrastructure circuit breaker.
+  assert.equal(circuitFailures, 0)
+  assert.equal(circuitProbesReleased, 4)
+
+  // 5. Positive control: ANY + valid functionCall -> HTTP 200 with functionCall preserved.
+  nextChunks = [
+    `data: ${JSON.stringify({
+      candidates: [
+        {
+          content: {
+            role: 'model',
+            parts: [{ functionCall: { name: 'reply', args: { content: 'probe' } } }],
+          },
+          finishReason: 'STOP',
+        },
+      ],
+    })}\n\n`,
+  ]
+  const r5 = await callRoute('/v1beta/models/gemini-4-hydrogen-high:streamGenerateContent?alt=sse', {
+    contents: [{ role: 'user', parts: [{ text: 'Call reply.' }] }],
+    tools: [{ functionDeclarations: [tools[0].functionDeclarations[0]] }],
+    toolConfig: { functionCallingConfig: { mode: 'ANY', allowedFunctionNames: ['reply'] } },
+  })
+  assert.equal(r5.statusCode, 200)
+  assert.match(r5.bodyText(), /"functionCall"/)
+  assert.match(r5.bodyText(), /"finishReason":"STOP"/)
+  assert.equal(logs.at(-1).final_state, 'verified')
+
+  // 6. Positive control: AUTO + plain-text STOP -> HTTP 200 normal STOP preserved.
+  nextChunks = [
+    `data: ${JSON.stringify({
+      candidates: [{ content: { role: 'model', parts: [{ text: 'plain text ok' }] }, finishReason: 'STOP' }],
+    })}\n\n`,
+  ]
+  const r6 = await callRoute('/v1beta/models/gemini-4-hydrogen-high:streamGenerateContent?alt=sse', {
+    contents: [{ role: 'user', parts: [{ text: 'Just say hi.' }] }],
+    tools,
+    toolConfig: { functionCallingConfig: { mode: 'AUTO' } },
+  })
+  assert.equal(r6.statusCode, 200)
+  assert.match(r6.bodyText(), /plain text ok/)
+  assert.match(r6.bodyText(), /"finishReason":"STOP"/)
+  assert.equal(logs.at(-1).final_state, 'verified')
+})
+
+test('publicError sanitizes HOST_INFRASTRUCTURE_CODES details/retryAfter while forwarding over-limit metadata', async () => {
+  const infraErr = Object.assign(new Error('ENOENT /run/private-gemini.sock'), {
+    code: 'gemini_host_socket_missing',
+    status: 503,
+    details: { socket_path: '/run/private-gemini.sock' },
+    retryAfter: 30,
+  })
+  const overlimitErr = Object.assign(new Error('API key rate limit exceeded (2/min)'), {
+    code: 'api_key_rate_limit',
+    status: 429,
+    details: {
+      limit_type: 'rpm',
+      current: 2,
+      limit: 2,
+      remaining: 0,
+      reset_at: '2026-11-24T12:01:00.000Z',
+      retry_after: 12,
+    },
+    retryAfter: 12,
+  })
+
+  for (const mode of ['complete', 'stream']) {
+    let nextErr = infraErr
+    const scheduler = {
+      catalog: async () => ({ models: ['gemini-2.5-pro'], environments: [] }),
+      ...(mode === 'complete'
+        ? {
+            complete: async () => {
+              throw nextErr
+            },
+          }
+        : {
+            stream: async () => {
+              throw nextErr
+            },
+          }),
+    }
+    const handler = createGeminiPublicHandler({
+      json: jsonResponder,
+      readBody: async (r) => r.body || {},
+      scheduler,
+    })
+
+    // 1. Infrastructure error must be sanitized: 503 gemini_host_unavailable, no details, no Retry-After.
+    nextErr = infraErr
+    const resInfra = makeRes()
+    await handler(
+      makeReq({
+        url: '/v1/chat/completions',
+        body: { model: 'gemini-2.5-pro', messages: [{ role: 'user', content: 'hi' }] },
+      }),
+      resInfra,
+    )
+    assert.equal(resInfra.statusCode, 503)
+    assert.equal(resInfra.headers['retry-after'], undefined)
+    const infraBody = resInfra.jsonBody()
+    assert.equal(infraBody.error.code, 'gemini_host_unavailable')
+    assert.equal(infraBody.error.details, undefined)
+    assert.doesNotMatch(resInfra.bodyText(), /private-gemini\.sock/)
+
+    // 2. Non-infrastructure over-limit error preserves status, Retry-After, and details.
+    nextErr = overlimitErr
+    const resLimit = makeRes()
+    await handler(
+      makeReq({
+        url: '/v1/chat/completions',
+        body: { model: 'gemini-2.5-pro', messages: [{ role: 'user', content: 'hi' }] },
+      }),
+      resLimit,
+    )
+    assert.equal(resLimit.statusCode, 429)
+    assert.equal(resLimit.headers['retry-after'], '12')
+    const limitBody = resLimit.jsonBody()
+    assert.equal(limitBody.error.code, 'api_key_rate_limit')
+    assert.equal(limitBody.error.type, 'rate_limit_error')
+    assert.equal(limitBody.error.details.limit_type, 'rpm')
+    assert.equal(limitBody.error.details.current, 2)
+    assert.equal(limitBody.error.details.limit, 2)
+  }
+})
+
+test('Gemini scheduler fails over pre-output 502/504, falls back to reactive-cooled accounts, and records attemptsRepo + hop_meta', async () => {
+  let clock = 1_700_000_000_000
+  const futureReset = new Date(clock + 3_600_000).toISOString()
+  const envs = [
+    {
+      id: 'env-a',
+      proxy_id: 'px-1',
+      auth_state: 'authorized',
+      auth_method: 'oauth',
+      models_discovered: true,
+      models: ['gemini-4-neon-high'],
+      capabilities: [...FULL_GEMINI_CAPABILITIES],
+      account: { state: 'ok', quotas: [], quota_groups: [] },
+    },
+    {
+      id: 'env-b',
+      proxy_id: 'px-2',
+      auth_state: 'authorized',
+      auth_method: 'oauth',
+      models_discovered: true,
+      models: ['gemini-4-neon-high'],
+      capabilities: [...FULL_GEMINI_CAPABILITIES],
+      account: { state: 'ok', quotas: [], quota_groups: [] },
+    },
+    {
+      id: 'env-zero',
+      proxy_id: 'px-3',
+      auth_state: 'authorized',
+      auth_method: 'oauth',
+      models_discovered: true,
+      models: ['gemini-4-neon-high'],
+      capabilities: [...FULL_GEMINI_CAPABILITIES],
+      account: {
+        state: 'ok',
+        quotas: [{ model: 'gemini-4-neon-high', remaining_fraction: 0, reset_at: futureReset }],
+        quota_groups: [],
+      },
+    },
+  ]
+
+  const recordedAttempts = []
+  const fakeAttemptsRepo = {
+    begin(entry) {
+      recordedAttempts.push({ ...entry, completed: null })
+    },
+    complete(requestId, attemptNo, result) {
+      const row = recordedAttempts.find((r) => r.requestId === requestId && r.attemptNo === attemptNo)
+      if (row) row.completed = result
+    },
+  }
+
+  let scenario = '502-then-ok'
+  const calls = []
+  const scheduler = createGeminiScheduler({
+    now: () => clock,
+    quotaCooldownMs: 60_000,
+    attemptsRepo: fakeAttemptsRepo,
+    callHost: async (op, payload) => {
+      if (op === 'list') return { payload_state: 'installed', environments: envs }
+      if (op === 'get') return envs.find((e) => e.id === payload.id)
+      throw new Error(`unexpected op ${op}`)
+    },
+    callHostStream: async (_op, payload) => {
+      calls.push({ id: payload.id, convId: payload.body?.conversation_id })
+      if (scenario === '502-then-ok') {
+        if (payload.id === 'env-a') {
+          return sseResponse([JSON.stringify({ code: 'gemini_inference_failed', message: 'bridge lost' })], {
+            statusCode: 502,
+            contentType: 'application/json',
+          })
+        }
+        return sseResponse([
+          `data: ${JSON.stringify({
+            candidates: [{ content: { role: 'model', parts: [{ text: 'recovered-from-502' }] }, finishReason: 'STOP' }],
+          })}\n\n`,
+        ])
+      }
+      if (scenario === 'midstream-502') {
+        return sseResponse([
+          `data: ${JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ text: 'partial-' }] } }] })}\n\n`,
+          `data: ${JSON.stringify({ error: { code: 502, message: 'midstream drop' } })}\n\n`,
+        ])
+      }
+      if (scenario === 'cool-a-only') {
+        if (payload.id === 'env-a') {
+          return sseResponse([JSON.stringify({ code: 'gemini_quota_exhausted', message: '429 a' })], {
+            statusCode: 429,
+            contentType: 'application/json',
+          })
+        }
+        return sseResponse([
+          `data: ${JSON.stringify({
+            candidates: [{ content: { role: 'model', parts: [{ text: 'b-ok' }] }, finishReason: 'STOP' }],
+          })}\n\n`,
+        ])
+      }
+      if (scenario === 'b-429-fallback-to-reactive-a') {
+        if (payload.id === 'env-b') {
+          return sseResponse([JSON.stringify({ code: 'gemini_quota_exhausted', message: '429 b' })], {
+            statusCode: 429,
+            contentType: 'application/json',
+          })
+        }
+        return sseResponse([
+          `data: ${JSON.stringify({
+            candidates: [
+              { content: { role: 'model', parts: [{ text: 'a-recovered-from-cooldown' }] }, finishReason: 'STOP' },
+            ],
+          })}\n\n`,
+        ])
+      }
+      throw new Error(`unknown scenario ${scenario}`)
+    },
+    resolveProxy: () => 'socks5h://192.0.2.10:1080',
+  })
+
+  // 1. Pre-output 502 on env-a fails over cleanly to env-b with a distinct conversation_id & full attemptsRepo log.
+  const t1 = await scheduler.stream({
+    requestId: 'req-502-failover',
+    model: 'gemini-4-neon-high',
+    geminiBody: { contents: [{ role: 'user', parts: [{ text: 'hello' }] }] },
+    stickyKey: 'key:sess-502',
+    apiKeyRecord: { id: 'k1', group_type: 'gemini' },
+  })
+  assert.equal(t1.account_id, 'env-b')
+  assert.equal(t1.text, 'recovered-from-502')
+  assert.equal(t1.attempt_count, 2)
+  assert.equal(t1.attempts.length, 2)
+  assert.equal(t1.attempts[0].account_id, 'env-a')
+  assert.equal(t1.attempts[0].upstream_status, 502)
+  assert.equal(t1.attempts[0].action, 'failover')
+  assert.equal(t1.attempts[1].account_id, 'env-b')
+  assert.equal(t1.attempts[1].action, 'ok')
+  assert.notEqual(calls[0].convId, calls[1].convId, '502 failover must mint a fresh conversation_id')
+  const rows1 = recordedAttempts.filter((r) => r.requestId === 'req-502-failover')
+  assert.equal(rows1.length, 2)
+  assert.equal(rows1[0].completed.terminalState, 'failed_retryable')
+  assert.equal(rows1[1].completed.terminalState, 'verified')
+
+  // 2. Mid-stream 502 after partial output MUST NOT failover or duplicate output.
+  scenario = 'midstream-502'
+  const beforeMid = calls.length
+  await assert.rejects(
+    () =>
+      scheduler.stream({
+        requestId: 'req-mid-502',
+        model: 'gemini-4-neon-high',
+        geminiBody: { contents: [{ role: 'user', parts: [{ text: 'mid' }] }] },
+        apiKeyRecord: { id: 'k1', group_type: 'gemini' },
+      }),
+    (err) => err.code === 'gemini_inference_failed' && err.attemptCount === 1,
+  )
+  assert.equal(calls.length, beforeMid + 1, 'mid-stream 502 must not failover')
+
+  // 3. Reactive 429 on env-a cools env-a (60s), then on next turn if uncooled env-b ALSO 429s,
+  // scheduler falls back to reactive-cooled env-a while STILL skipping proactively-exhausted env-zero!
+  scenario = 'cool-a-only'
+  const t3 = await scheduler.stream({
+    requestId: 'req-cool-a',
+    model: 'gemini-4-neon-high',
+    geminiBody: { contents: [{ role: 'user', parts: [{ text: 'trigger cool a' }] }] },
+    apiKeyRecord: { id: 'k1', group_type: 'gemini' },
+  })
+  assert.equal(t3.account_id, 'env-b')
+
+  clock += 5_000
+  scenario = 'b-429-fallback-to-reactive-a'
+  const beforeFb = calls.length
+  const t4 = await scheduler.stream({
+    requestId: 'req-fb-reactive',
+    model: 'gemini-4-neon-high',
+    geminiBody: { contents: [{ role: 'user', parts: [{ text: 'try fallback' }] }] },
+    apiKeyRecord: { id: 'k1', group_type: 'gemini' },
+  })
+  assert.equal(t4.account_id, 'env-a')
+  assert.equal(t4.text, 'a-recovered-from-cooldown')
+  assert.equal(t4.attempt_count, 2)
+  assert.deepEqual(
+    calls.slice(beforeFb).map((c) => c.id),
+    ['env-b', 'env-a'],
+    'must try uncooled env-b first, then fall back to reactive-cooled env-a, never touching 0% env-zero',
+  )
+  assert.equal(t4.attempts[1].selection_reason, 'cooldown_fallback')
+})
+
+test('429 failover: pre-content SSE meta/start error switches accounts, preserves earliest-expiry order in all_cooled_probe, honors retry_after_ms, and scopes cooldown per model', async () => {
+  let clock = 1_750_000_000_000
+  const envs = [
+    {
+      id: 'env-a',
+      proxy_id: 'px-a',
+      auth_state: 'authorized',
+      auth_method: 'oauth',
+      models_discovered: true,
+      models: ['gemini-4-neon-xhigh', 'gemini-4-hydrogen-high'],
+      capabilities: [...NATIVE_TUI_CAPABILITIES],
+      account: { state: 'ok', quotas: [], quota_groups: [] },
+    },
+    {
+      id: 'env-b',
+      proxy_id: 'px-b',
+      auth_state: 'authorized',
+      auth_method: 'oauth',
+      models_discovered: true,
+      models: ['gemini-4-neon-xhigh', 'gemini-4-hydrogen-high'],
+      capabilities: [...NATIVE_TUI_CAPABILITIES],
+      account: { state: 'ok', quotas: [], quota_groups: [] },
+    },
+    {
+      id: 'env-c',
+      proxy_id: 'px-c',
+      auth_state: 'authorized',
+      auth_method: 'oauth',
+      models_discovered: true,
+      models: ['gemini-4-neon-xhigh', 'gemini-4-hydrogen-high'],
+      capabilities: [...NATIVE_TUI_CAPABILITIES],
+      account: { state: 'ok', quotas: [], quota_groups: [] },
+    },
+  ]
+
+  // Pool scheduler with biased lastUsed (env-c used most recently, env-a never used)
+  const tracker = makeCircuitTracker()
+  tracker.lastUsed.set('gemini:env-c', clock - 1_000)
+  tracker.lastUsed.set('gemini:env-b', clock - 2_000)
+  tracker.lastUsed.set('gemini:env-a', 0)
+  tracker.reserveExternalCandidates = (candidates, { excluded }) => {
+    const avail = candidates
+      .filter((c) => !excluded.has(c.accountId))
+      .sort(
+        (l, r) =>
+          (tracker.lastUsed.get(l.accountId) || 0) - (tracker.lastUsed.get(r.accountId) || 0) ||
+          l.accountId.localeCompare(r.accountId),
+      )
+    return avail[0] ? { selected: avail[0], reservation: { release() {} } } : null
+  }
+
+  let mode = 'preContentSse429OnA'
+  const calls = []
+  const scheduler = createGeminiScheduler({
+    now: () => clock,
+    quotaCooldownMs: 60_000,
+    poolScheduler: tracker,
+    callHost: async (op, payload) => {
+      if (op === 'list') return { payload_state: 'installed', environments: envs }
+      if (op === 'get') return envs.find((e) => e.id === payload.id)
+      if (op === 'infer-cancel') return { cancelled: true }
+      throw new Error(`unexpected op ${op}`)
+    },
+    callHostStream: async (_op, payload) => {
+      calls.push({ id: payload.id, model: payload.model })
+      if (mode === 'preContentSse429OnA' && payload.id === 'env-a') {
+        // Upstream emits a metadata-only SSE chunk (triggers decoder `start` + `meta` without any
+        // content bytes written to downstream google.gemini stream) followed by SSE 429 error!
+        return sseResponse([
+          `data: ${JSON.stringify({
+            responseId: 'r-pre-429',
+            modelVersion: 'gemini-4-neon-xhigh',
+            craggeminiMeta: { conversation_id: payload.body?.conversation_id || 'gc_1' },
+            candidates: [],
+          })}\n\n`,
+          `data: ${JSON.stringify({
+            error: { code: 429, status: 'RESOURCE_EXHAUSTED', message: 'model capacity' },
+          })}\n\n`,
+        ])
+      }
+      if (mode === 'all429WithRetryAfter') {
+        const retryMs = payload.id === 'env-a' ? 90_000 : payload.id === 'env-b' ? 15_000 : 45_000
+        return sseResponse(
+          [JSON.stringify({ code: 'gemini_quota_exhausted', message: '429', retry_after_ms: retryMs })],
+          { statusCode: 429, contentType: 'application/json' },
+        )
+      }
+      if (mode === 'probeOrderCheck') {
+        return sseResponse([JSON.stringify({ code: 'gemini_quota_exhausted', message: 'still 429' })], {
+          statusCode: 429,
+          contentType: 'application/json',
+        })
+      }
+      return sseResponse([
+        `data: ${JSON.stringify({
+          candidates: [{ content: { role: 'model', parts: [{ text: `ok-from-${payload.id}` }] }, finishReason: 'STOP' }],
+        })}\n\n`,
+      ])
+    },
+    resolveProxy: () => 'socks5h://192.0.2.10:1080',
+  })
+
+  const handler = createGeminiPublicHandler({
+    json: jsonResponder,
+    readBody: async () => ({}),
+    scheduler,
+  })
+
+  // 1. Streaming /v1beta/...:streamGenerateContent where env-a emits start+meta then SSE 429 MUST switch to env-b!
+  const res1 = makeRes()
+  await handler(
+    makeReq({
+      url: '/v1beta/models/gemini-4-neon-xhigh:streamGenerateContent',
+      body: { contents: [{ role: 'user', parts: [{ text: 'hello' }] }] },
+    }),
+    res1,
+  )
+  assert.equal(res1.statusCode, 200)
+  assert.match(res1.bodyText(), /ok-from-env-b/)
+  assert.deepEqual(
+    calls.map((c) => c.id),
+    ['env-a', 'env-b'],
+    'pre-content start/meta SSE 429 must seamlessly switch from env-a to env-b',
+  )
+
+  // 2. Sibling Gemini model (gemini-4-hydrogen-high) on env-a MUST NOT be poisoned by gemini-4-neon-xhigh 429!
+  const snapAfter429 = scheduler.cooldownSnapshot()
+  assert.equal(Object.keys(snapAfter429.groups).length, 0, 'reactive 429 must not poison entire quota group')
+  assert.ok(snapAfter429.models['env-a:gemini-4-neon-xhigh'] > clock)
+
+  const beforeSibling = calls.length
+  const sibTurn = await scheduler.stream({
+    model: 'gemini-4-hydrogen-high',
+    geminiBody: { contents: [{ role: 'user', parts: [{ text: 'sibling ok' }] }] },
+    apiKeyRecord: { id: 'k1', group_type: 'gemini' },
+  })
+  assert.equal(sibTurn.account_id, 'env-c', 'uncooled env-c/env-a remain eligible for sibling model')
+  assert.equal(calls.length, beforeSibling + 1)
+
+  // 3. When all accounts 429 with distinct retry_after_ms, all_cooled_probe MUST try earliest-expiry first
+  // (env-b @ +15s, then env-c @ +45s, then env-a @ +90s) even when poolScheduler.lastUsed prefers another order!
+  clock += 70_000
+  mode = 'all429WithRetryAfter'
+  await assert.rejects(
+    () =>
+      scheduler.stream({
+        model: 'gemini-4-neon-xhigh',
+        geminiBody: { contents: [{ role: 'user', parts: [{ text: 'cool all' }] }] },
+        apiKeyRecord: { id: 'k1', group_type: 'gemini' },
+      }),
+    (err) => err.code === 'gemini_quota_exhausted' && err.attemptCount === 3,
+  )
+  const snapAll = scheduler.cooldownSnapshot()
+  assert.equal(snapAll.models['env-b:gemini-4-neon-xhigh'], clock + 15_000)
+  assert.equal(snapAll.models['env-c:gemini-4-neon-xhigh'], clock + 45_000)
+  assert.equal(snapAll.models['env-a:gemini-4-neon-xhigh'], clock + 90_000)
+
+  // Bias poolScheduler.lastUsed heavily toward env-a; all_cooled_probe must STILL probe earliest expiry first!
+  tracker.lastUsed.set('gemini:env-a', 1)
+  tracker.lastUsed.set('gemini:env-b', clock + 100)
+  tracker.lastUsed.set('gemini:env-c', clock + 50)
+  clock += 5_000
+  mode = 'probeOrderCheck'
+  const beforeProbe = calls.length
+  await assert.rejects(
+    () =>
+      scheduler.stream({
+        model: 'gemini-4-neon-xhigh',
+        geminiBody: { contents: [{ role: 'user', parts: [{ text: 'probe order' }] }] },
+        apiKeyRecord: { id: 'k1', group_type: 'gemini' },
+      }),
+    (err) => err.code === 'gemini_quota_exhausted' && err.attemptCount === 3,
+  )
+  assert.deepEqual(
+    calls.slice(beforeProbe).map((c) => c.id),
+    ['env-b', 'env-c', 'env-a'],
+    'all_cooled_probe must preserve earliest cooldown expiry order instead of stale lastUsed/alphabetical order',
+  )
 })

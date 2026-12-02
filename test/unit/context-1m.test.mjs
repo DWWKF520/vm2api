@@ -170,7 +170,7 @@ test('inbound [1m] injects context-1m on allowed sonnet-5 for official and unoff
   assert.equal(ensureContext1mBeta(`${CONTEXT_1M_BETA},oauth-2025-04-20`), `${CONTEXT_1M_BETA},oauth-2025-04-20`)
 })
 
-test('OAuth thinking keeps enabled on Claude 5 / Fable and converts Haiku adaptive', () => {
+test('OAuth thinking keeps the caller type on Claude 5 / Fable / Haiku', () => {
   const sonnet = normalizeThinkingForModel({
     model: 'claude-sonnet-5',
     thinking: { type: 'enabled', budget_tokens: 8000 },
@@ -195,8 +195,7 @@ test('OAuth thinking keeps enabled on Claude 5 / Fable and converts Haiku adapti
     model: 'claude-haiku-4-5-20251001',
     thinking: { type: 'adaptive' },
   })
-  assert.equal(haiku.thinking.type, 'enabled')
-  assert.ok(haiku.thinking.budget_tokens > 0)
+  assert.equal(haiku.thinking.type, 'adaptive')
 
   const seed = seedDefaultPolicy()
   assert.equal(seed.models['claude-sonnet-5'].params.on_enabled, 'passthrough')

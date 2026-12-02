@@ -6,6 +6,7 @@ import {
   liftMidConversationSystemMessages,
   mergeConsecutiveAnthropicMessages,
   messageHasTurnControls,
+  stripEmptyEffort,
   stripIllegalContentFields,
   sanitizeAnthropicBody,
 } from './sanitize.mjs'
@@ -17,7 +18,6 @@ import {
   downgradeUngatedThinkingDisplay,
 } from './thinking.mjs'
 import {
-  applyMaxTokensCap,
   applyModelRequestRules,
   getCapabilities,
   isHaiku55Model,
@@ -118,6 +118,16 @@ export function hasUsableThinkingSignature(signature) {
   if (!value || value.length < 24) return false
   return !DUMMY_THINKING_SIGNATURES.has(value)
 }
+/** Models that accept an opaque redacted_thinking block as-is. */
+function redactedThinkingModel(model = '') {
+  const bare = String(model || '')
+    .split('[')[0]
+    .split('/')
+    .filter(Boolean)
+    .pop()
+  return /^claude-(?:(?:sonnet|opus|haiku)-5(?:[-.][0-9]+)?|(?:fable|mythos)-5(?:[-.][0-9]+)?)(?=-|$)/i.test(bare || '')
+}
+
 function signedThinkingModel(model = '') {
   if (isOpus55Model(model) || isHaiku55Model(model)) return true
   const bare = String(model || '')
@@ -125,13 +135,25 @@ function signedThinkingModel(model = '') {
     .split('/')
     .filter(Boolean)
     .pop()
-  return /^claude-sonnet-5(?:-5|\.5)(?=-|$)/i.test(bare || '')
+  // Only the models documented as signature-opaque: the 5.5 line (opus/sonnet/
+  // haiku), and the fable/mythos 5 family. opus-5 / sonnet-5 keep the strict
+  // length gate, matching the older signed-chain behaviour.
+  return /^claude-(?:(?:sonnet|opus|haiku)-5[-.]5|(?:fable|mythos)-5(?:[-.][0-9]+)?)(?=-|$)/i.test(bare || '')
 }
 
-/** 5.5 accepts any non-dummy signature. Length is not a checksum. */
+/** Claude 5.x accepts any non-dummy signature. Length is not a checksum. */
 function hasNonDummyThinkingSignature(signature) {
   const value = String(signature || '').trim()
   return value.length > 0 && !DUMMY_THINKING_SIGNATURES.has(value)
+}
+
+/**
+ * Signature gate for the preserve path. Claude 5.x keeps a short caller
+ * signature (`abcd` is opaque, not a checksum), but an absent or dummy one is
+ * still unusable, exactly as on older models.
+ */
+function hasPreservableSignature(signature, lenient) {
+  return lenient ? hasNonDummyThinkingSignature(signature) : hasUsableThinkingSignature(signature)
 }
 
 function dropSignedThinkingChain(messages) {
@@ -161,58 +183,7 @@ function thinkingModeEnabled(body) {
   return type === 'enabled' || type === 'adaptive'
 }
 
-/** Anthropic accepts temperature / top_p in [0,1]; top_k is a positive integer. */
-const SAMPLING_RANGES = { temperature: [0, 1], top_p: [0, 1] }
-
-/**
- * Clean the caller's sampling values before any thinking rule looks at them:
- * out-of-range numbers are clamped into the legal interval, numeric strings
- * become numbers, and anything that is not a finite number is dropped so the
- * OAuth defaults can refill it. Upstream 400s on each of those shapes.
- */
-function normalizeSamplingRanges(body) {
-  for (const [key, [low, high]] of Object.entries(SAMPLING_RANGES)) {
-    if (!Object.prototype.hasOwnProperty.call(body, key)) continue
-    const raw = body[key]
-    if (raw === null || raw === undefined || raw === '' || typeof raw === 'boolean') {
-      delete body[key]
-      continue
-    }
-    const value = Number(raw)
-    if (!Number.isFinite(value)) {
-      delete body[key]
-      continue
-    }
-    body[key] = Math.min(high, Math.max(low, value))
-  }
-  if (Object.prototype.hasOwnProperty.call(body, 'top_k')) {
-    const value = Number(body.top_k)
-    if (!Number.isFinite(value) || value < 1) delete body.top_k
-    else body.top_k = Math.floor(value)
-  }
-  return body
-}
-
-/** Thinking types upstream reads as "reasoning is on", so sampling is locked. */
-const SAMPLING_LOCKED_THINKING = new Set(['enabled', 'adaptive', 'between_tools'])
-
-/**
- * `between_tools` is a thinking mode too: `responsesToClaude` injects it when a
- * caller asks for effort `off`, and upstream then rejects the caller's own
- * temperature. A `requires_adaptive` model reasons even when the body carries
- * no thinking at all, so its sampling is locked on shape alone.
- */
-function thinkingLocksSampling(body) {
-  const type = String(body?.thinking?.type || '').toLowerCase()
-  if (SAMPLING_LOCKED_THINKING.has(type)) return true
-  try {
-    return getCapabilities(body?.model).requires_adaptive === true
-  } catch {
-    return false
-  }
-}
-
-/** Remove every sampling field; `drop` retries send none of them at all. */
+/** Remove every sampling field; `drop` is the explicit retry after an upstream refused them. */
 function stripSampling(body) {
   for (const key of ['temperature', 'top_p', 'top_k']) {
     if (Object.prototype.hasOwnProperty.call(body, key)) delete body[key]
@@ -221,23 +192,14 @@ function stripSampling(body) {
 }
 
 /**
- * Anthropic: a thinking request only accepts temperature=1 and rejects
- * top_p / top_k. Real Claude Code sends temperature: 1, so the value is
- * pinned rather than omitted. Illegal values are corrected, never forwarded.
- *
- * `drop` is the retry after an upstream refused the sampling fields themselves
- * rather than their values: pinning temperature=1 would be refused again, so
- * the mimicry value gives way and the request carries no sampling at all.
+ * Caller sampling is forwarded as sent. Only the retry after the upstream
+ * refused the fields themselves removes them; values are not pinned to 1 or
+ * deleted because thinking is on.
  */
 export function alignSamplingWithThinking(body = {}, { drop = false } = {}) {
   if (!body || typeof body !== 'object') return body
   if (drop) return stripSampling(body)
-  const out = normalizeSamplingRanges(body)
-  if (!thinkingLocksSampling(out)) return out
-  if (out.temperature !== 1) out.temperature = 1
-  if (Object.prototype.hasOwnProperty.call(out, 'top_p')) delete out.top_p
-  if (Object.prototype.hasOwnProperty.call(out, 'top_k')) delete out.top_k
-  return out
+  return body
 }
 
 /**
@@ -268,7 +230,11 @@ export function stripInvalidThinkingBlocks(body = {}, { preserveThinkingBlocks =
   if (!Array.isArray(body.messages)) return body
   const betweenTools = body.thinking?.type === 'between_tools'
   const keepSigned = thinkingModeEnabled(body) || betweenTools
-  const chainModel = !preserveThinkingBlocks && (betweenTools || signedThinkingModel(body.model))
+  // 5.5 accepts any non-dummy signature (it is not a checksum); older models
+  // still need the length gate, so the preserve path must pick per model.
+  const lenientSignature = signedThinkingModel(body.model)
+  const redactedModel = redactedThinkingModel(body.model)
+  const chainModel = !preserveThinkingBlocks && (betweenTools || lenientSignature)
   let changed = false
   let chainBroken = false
   const messages = body.messages.map((message) => {
@@ -290,9 +256,15 @@ export function stripInvalidThinkingBlocks(body = {}, { preserveThinkingBlocks =
       const type = block?.type
       if (type === 'thinking' || type === 'redacted_thinking') {
         if ((keepSigned || preserveThinkingBlocks) && message.role === 'assistant') {
-          // Omitted thinking keeps empty text; redacted thinking keeps encrypted data.
+          // Omitted thinking keeps empty text; redacted thinking keeps encrypted
+          // data, but only on the models that accept it as-is.
           if (preserveThinkingBlocks) {
-            if (type === 'redacted_thinking' || hasUsableThinkingSignature(block.signature)) {
+            const isRedacted = type === 'redacted_thinking'
+            // Redacted blocks are opaque ciphertext: keep any non-empty one on
+            // the models that take thinking at all, independent of the length
+            // gate that applies to plain signatures.
+            const keepRedacted = isRedacted && redactedModel && !!String(block.data || '').trim()
+            if (keepRedacted || (!isRedacted && hasPreservableSignature(block.signature, lenientSignature))) {
               pushUniqueThinking(block)
             } else {
               changed = true
@@ -502,11 +474,9 @@ export function sanitizeAnthropicBodyForBetaTokens(body = {}, anthropicBetaHeade
   return downgradeUngatedThinkingDisplay(out, anthropicBetaHeader)
 }
 
-/** Fill missing Claude OAuth body defaults for temperature and tools. */
+/** Fill the tools container only; sampling and thinking stay caller-owned. */
 export function ensureClaudeOAuthBodyDefaults(body = {}, { dropSampling = false } = {}) {
   const out = body && typeof body === 'object' ? body : {}
-  // A drop retry must not refill what the upstream just refused.
-  if (!dropSampling && out.temperature == null) out.temperature = 1
   if (!Array.isArray(out.tools)) out.tools = []
   if (out.tools.length === 0 && out.tool_choice) delete out.tool_choice
   return out
@@ -533,13 +503,16 @@ export function prepareAnthropicRequest(
   // Model-aware thinking normalize (adaptive ↔ enabled) before other policy
   normalizeThinkingForModel(out)
   out = applyModelRequestRules(out)
-  applyMaxTokensCap(out)
+  // max_tokens is caller-owned; an over-cap value is the upstream's to reject.
   if (unofficial) {
     out = ensureUnofficialAdaptiveThinking(out)
     out = ensureUnofficialEffortHigh(out)
     validateBetweenToolsThinking(out)
     out = rectifyUnofficialRequest(out)
-  } else out = ensureOutputConfigSchema(out)
+  } else {
+    out = stripEmptyEffort(out)
+    out = ensureOutputConfigSchema(out)
+  }
   if (Array.isArray(out.system)) {
     out.system = cleanContent(out.system, { keepEmptyIdentity: true })
   }
@@ -906,7 +879,6 @@ export function toStandardAnthropicBody(body, options = {}) {
     reuseCanonicalHistory: options.reuseCanonicalHistory === true && !isSmallTextTurn(body),
   })
   if (Array.isArray(shaped.tools)) shaped.tools = normalizeToolInputSchemas(shaped.tools)
-  applyMaxTokensCap(shaped)
   return scrubUpstreamClientBody(shaped, options)
 }
 

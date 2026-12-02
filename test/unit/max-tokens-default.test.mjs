@@ -17,12 +17,12 @@ test('missing max_tokens follows official per-model defaults', () => {
   assert.equal(defaultMaxTokensForModel('not-a-catalog-model'), 16384)
 })
 
-test('sanitize fills model default and never overwrites inbound', () => {
-  const filled = sanitizeAnthropicBody({
+test('sanitize leaves max_tokens exactly as the caller sent it', () => {
+  const omitted = sanitizeAnthropicBody({
     model: 'claude-sonnet-5',
     messages: [{ role: 'user', content: 'hi' }],
   })
-  assert.equal(filled.max_tokens, 64000)
+  assert.equal(Object.hasOwn(omitted, 'max_tokens'), false)
 
   const kept = sanitizeAnthropicBody({
     model: 'claude-sonnet-5',
@@ -31,11 +31,11 @@ test('sanitize fills model default and never overwrites inbound', () => {
   })
   assert.equal(kept.max_tokens, 512)
 
-  const haiku = sanitizeAnthropicBody({
+  const haikuOmitted = sanitizeAnthropicBody({
     model: 'claude-haiku-4-5-20251001',
     messages: [{ role: 'user', content: 'hi' }],
   })
-  assert.equal(haiku.max_tokens, 8192)
+  assert.equal(Object.hasOwn(haikuOmitted, 'max_tokens'), false)
 })
 
 test('OpenAI chat convert uses the same per-model default', () => {
@@ -45,21 +45,23 @@ test('OpenAI chat convert uses the same per-model default', () => {
   })
   assert.equal(claude.max_tokens, 32000)
 })
-test('front protocol cleaning caps oversized budgets without raising explicit caller budgets', () => {
+test('an explicit max_tokens is forwarded as sent, over cap included', () => {
   const model = 'claude-opus-5'
   const cap = Number(getModelParams(model).max_tokens_cap)
-  const explicit = Math.floor(cap / 2)
-  for (const [requested, expected] of [
-    [cap + 1, cap],
-    [explicit, explicit],
-  ]) {
+  for (const requested of [cap + 1, Math.floor(cap / 2), 999999]) {
     const input = {
       model,
       max_tokens: requested,
       messages: [{ role: 'user', content: 'hi' }],
     }
     const out = toStandardAnthropicBody(input).body
-    assert.equal(out.max_tokens, expected)
+    assert.equal(out.max_tokens, requested)
     assert.equal(input.max_tokens, requested)
   }
+})
+
+test('an omitted max_tokens stays omitted so the upstream picks its default', () => {
+  const input = { model: 'claude-opus-5', messages: [{ role: 'user', content: 'hi' }] }
+  const out = toStandardAnthropicBody(input).body
+  assert.equal(Object.hasOwn(out, 'max_tokens'), false)
 })

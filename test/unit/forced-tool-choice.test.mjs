@@ -65,7 +65,7 @@ test('supported forced choices survive API and CLI assembly without adding stric
   }
 })
 
-test('worker defaults do not enable thinking when Haiku forces a tool', () => {
+test('worker leaves omitted thinking omitted when Haiku forces a tool', () => {
   for (const model of ['claude-haiku-4-5', 'claude-haiku-5-5']) {
     for (const choice of [{ type: 'tool', name: 'chosen' }, { type: 'any' }]) {
       const body = { ...fixture(), model, tool_choice: choice }
@@ -78,31 +78,22 @@ test('worker defaults do not enable thinking when Haiku forces a tool', () => {
           cragPrint,
           exec: { workerStatus: { runtime_variant: 'crag-v2', capabilities: ['model_directive'] } },
         }).body
-        assert.deepEqual(out.thinking, { type: 'disabled' })
+        assert.equal(out.thinking, undefined)
         assert.deepEqual(out.tool_choice, choice)
-        assert.equal(out.tools[0].strict, undefined)
-        assert.equal(out.crag_model?.capabilities.requires_adaptive, cragPrint ? false : undefined)
-        assert.equal(
-          out.crag_model?.capabilities.supports_adaptive,
-          cragPrint ? model === 'claude-haiku-5-5' : undefined,
-        )
       }
       assert.equal(body.thinking, undefined)
     }
   }
 })
 
-test('Haiku rejects explicit effort that would turn thinking back on with a forced tool', () => {
-  assert.throws(
-    () => validateToolChoice({ ...fixture(), output_config: { effort: 'xhigh' } }),
-    (error) => error.status === 400 && error.body.error.code === 'tool_choice_incompatible',
-  )
+test('Haiku forwards forced choice with explicit effort', () => {
+  assert.doesNotThrow(() => validateToolChoice({ ...fixture(), output_config: { effort: 'xhigh' } }))
   assert.doesNotThrow(() => validateToolChoice({ ...fixture(), output_config: { effort: 'high' } }))
 })
 
-test('Fable uses its adaptive default without changing compatible caller tool choices', () => {
+test('Fable forwards caller thinking and tool choice unchanged', () => {
   for (const model of ['fable', 'claude-fable-5.1', 'claude-fable-5-2', 'claude-mythos-5-2']) {
-    for (const thinking of [undefined, { type: 'disabled' }]) {
+    for (const thinking of [undefined, { type: 'disabled' }, { type: 'enabled', budget_tokens: 2048 }]) {
       const body = { ...fixture(), model, tool_choice: { type: 'auto' }, thinking }
       const before = structuredClone(body)
       assert.doesNotThrow(() => validateToolChoice(body))
@@ -115,35 +106,45 @@ test('Fable uses its adaptive default without changing compatible caller tool ch
           exec: { workerStatus: { runtime_variant: 'crag-v2', capabilities: ['model_directive'] } },
         }).body,
       ]) {
-        assert.equal(out.thinking?.type, 'adaptive')
+        assert.deepEqual(out.thinking, thinking)
         assert.deepEqual(out.tool_choice, body.tool_choice)
         assert.equal(out.max_tokens, body.max_tokens)
-        if (out.crag_model) assert.equal(out.crag_model.capabilities.requires_adaptive, true)
       }
       assert.deepEqual(body, before)
     }
   }
 })
 
-test('unsupported thinking and malformed choices fail explicitly', () => {
-  for (const model of [
-    'claude-opus-5-5',
-    'claude-opus-5.5',
-    'claude-sonnet-5-5',
-    'fable',
-    'claude-fable-5-2',
-    'claude-mythos-5-2',
-  ]) {
+test('Opus 5.5 forwards forced thinking and tool choice to upstream', () => {
+  for (const model of ['claude-opus-5-5', 'claude-opus-5.5']) {
     const input = { ...fixture(), model }
     const before = structuredClone(input)
-    assert.throws(
-      () => validateToolChoice(input),
-      (e) => e.status === 400 && e.body.error.code === 'tool_choice_incompatible',
-    )
+    assert.doesNotThrow(() => validateToolChoice(input))
+    assert.deepEqual(input, before)
+    const prepared = prepareAnthropicRequest(input)
+    assert.deepEqual(prepared.thinking, { type: 'disabled' })
+    assert.deepEqual(prepared.tool_choice, { type: 'tool', name: 'chosen' })
+  }
+  for (const thinking of [
+    { type: 'enabled', budget_tokens: 1024 },
+    { type: 'adaptive' },
+    { type: 'disabled', budget_tokens: 2048 },
+  ]) {
+    const input = { ...fixture(), model: 'claude-opus-5-5', thinking }
+    assert.doesNotThrow(() => validateToolChoice(input))
+    assert.deepEqual(prepareAnthropicRequest(input).thinking, thinking)
+  }
+})
+
+test('adaptive-only models forward forced tool choice to upstream', () => {
+  for (const model of ['claude-sonnet-5-5', 'fable', 'claude-fable-5-2', 'claude-mythos-5-2']) {
+    const input = { ...fixture(), model }
+    const before = structuredClone(input)
+    assert.doesNotThrow(() => validateToolChoice(input))
     assert.deepEqual(input, before)
   }
   for (const thinking of [{ type: 'enabled', budget_tokens: 1024 }, { type: 'adaptive' }]) {
-    assert.throws(() => validateToolChoice({ ...fixture(), thinking }), /cannot be combined/)
+    assert.doesNotThrow(() => validateToolChoice({ ...fixture(), model: 'claude-sonnet-5-5', thinking }))
   }
   assert.throws(
     () => validateToolChoice({ ...fixture(), tool_choice: { type: 'tool', name: 'missing' } }),
@@ -194,8 +195,10 @@ for (const protocol of ['anthropic.messages', 'openai.chat', 'openai.responses']
     )
   })
 
-  test(`${protocol} OAuth rejects unsupported requests before admission or upstream selection`, async () => {
+  test(`${protocol} unsupported shape still rejects before admission or upstream selection`, async () => {
     const input = protocolRequest(protocol, 'claude-sonnet-5-5')
+    if (protocol === 'anthropic.messages') input.tool_choice = { type: 'tool', name: 'missing' }
+    else input.tool_choice = { type: 'function', name: 'missing' }
     let admissions = 0
     let selections = 0
     const response = { headersSent: false, on() {}, once() {}, off() {}, write() {}, end() {} }
@@ -247,8 +250,19 @@ for (const protocol of ['anthropic.messages', 'openai.chat', 'openai.responses']
     }
     await handler.handleProtocol(req, response, protocol, '/v1/messages')
     assert.equal(response.status, 400)
-    assert.equal(response.body.error.code, 'tool_choice_incompatible')
+    assert.match(response.body.error.code, /^(invalid_tool_choice|invalid_responses_conversion|invalid_messages_conversion)$/)
     assert.equal(admissions, 0)
     assert.equal(selections, 0)
+  })
+
+  test(`${protocol} Opus 5.5 forced choice passes ingress validation unchanged`, () => {
+    const input = protocolRequest(protocol, 'claude-opus-5-5')
+    const converted = toClaudeMessages(protocol, input).claude
+    const shaped = officialMessagesBody(converted)
+    const before = structuredClone(shaped)
+    assert.doesNotThrow(() => validateToolChoice(shaped))
+    assert.deepEqual(shaped, before)
+    assert.equal(shaped.tool_choice.type, 'tool')
+    assert.equal(shaped.tool_choice.name, 'chosen')
   })
 }
