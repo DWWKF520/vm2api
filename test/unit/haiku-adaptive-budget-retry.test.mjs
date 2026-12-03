@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { openDatabase, closeDatabase } from '../../src/lib/db/database.mjs'
 import { FailoverRunner } from '../../src/lib/pool/failover-runner.mjs'
 import { classifyUpstreamResult } from '../../src/lib/pool/upstream-error-policy.mjs'
+import { createFailoverMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
 import { applyMinMaxTokens } from '../../src/lib/protocol/min-max-tokens.mjs'
 import { resetModelPolicy } from '../../src/lib/protocol/model-policy.mjs'
 import { prepareCliHopBody } from '../../src/lib/protocol/outbound-attempt.mjs'
@@ -74,7 +75,10 @@ test('adaptive thinking is forwarded unchanged on Haiku 4.5', () => {
 
 test('an adaptive refusal with no repairable change stops instead of resending', async () => {
   const scheduler = makeTestScheduler([makeCandidate('1')])
-  const runner = new FailoverRunner({ scheduler })
+  const runner = new FailoverRunner({
+    scheduler,
+    schedulerRuntime: createFailoverMockSchedulerRuntime({ scheduler }),
+  })
   const input = applyMinMaxTokens(makeHaikuAdaptiveRequest(2048), {})
   const hops = []
   const result = await runner.run({

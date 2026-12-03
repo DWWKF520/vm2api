@@ -2,17 +2,34 @@ import type { UsageAccountRow } from '@/types/panel-usage'
 import type { Vm } from '@/types/panel-vm'
 import { credTypeLabel, credTypeOf } from '@/lib/cred-type'
 import { usedPctOf } from '@/lib/format'
-import { isCodexVm, platformLabel } from '@/lib/vm-kind'
+import { windowProbed } from '@/lib/pool-quota'
+import { subscriptionSortKey } from '@/lib/subscription-expiry'
+import {
+  compareSlotOrder,
+  isCodexVm,
+  platformLabel,
+  slotCodeOf,
+  slotDisplayTitle,
+  slotRawEmail,
+} from '@/lib/vm-kind'
 import { claudeTier, fleetGroup, vmCredDead, vmFailedAt } from '@/lib/vm-status'
 import { vmCacheHitPct, vmTotalCost, vmWindowCosts } from '@/lib/vm-usage'
 import { Button } from '@/components/ui/button'
 import { PlatformChip } from '@/components/platform-chip'
 import { zoneOf, type VmZoneFilter } from '@/features/vm/vm-rack-model'
 
-export { VmTable } from './vm-list-table'
+export { VmOpsSummaryStrip, VmTable } from './vm-list-table'
 
 export type VmSortKey =
-  'name' | 'today' | 'cache' | 'remain' | 'status' | 'cost7' | 'total'
+  | 'slot'
+  | 'name'
+  | 'expiry'
+  | 'today'
+  | 'cache'
+  | 'remain'
+  | 'status'
+  | 'cost7'
+  | 'total'
 
 /**
  * 状态优先级：在池 → 受限 → 关闭调用 → 未使用 → 无效凭证 → revoke。
@@ -24,6 +41,7 @@ function statusRank(vm: Vm): number {
     {
       pool: 0,
       host_verified: 0.25,
+      quota_exhausted: 1.25,
       pending: 0.5,
       restricted: 1,
       host_failed: 1.5,
@@ -45,24 +63,7 @@ function statusRank(vm: Vm): number {
 function deadCmp(a: Vm, b: Vm): number {
   const d = vmFailedAt(b) - vmFailedAt(a)
   if (d) return d
-  return String(a.name || a.id || '')
-    .toLowerCase()
-    .localeCompare(String(b.name || b.id || '').toLowerCase())
-}
-
-/**
- * 按状态优先级排序，同级内按名称（无效凭证组例外，见 `deadCmp`）。
- * 默认顺序让运维先看到还能用的槽位，坏的沉到底部。
- */
-export function sortVmsByStatus(vms: Vm[]): Vm[] {
-  return vms.slice().sort((a, b) => {
-    const d = statusRank(a) - statusRank(b)
-    if (d) return d
-    if (vmCredDead(a) && vmCredDead(b)) return deadCmp(a, b)
-    return String(a.name || a.id || '')
-      .toLowerCase()
-      .localeCompare(String(b.name || b.id || '').toLowerCase())
-  })
+  return compareSlotOrder(a, b)
 }
 
 export function sortVms(
@@ -88,7 +89,7 @@ export function sortVms(
       case 'status':
         return statusRank(vm)
       default:
-        return String(vm.name || vm.id || '').toLowerCase()
+        return slotDisplayTitle(vm).toLowerCase()
     }
   }
   return vms.slice().sort((a, b) => {
@@ -99,14 +100,33 @@ export function sortVms(
     const db = vmCredDead(b)
     if (da !== db) return da ? 1 : -1
     if (da && db) return deadCmp(a, b)
-    if (key === 'remain' && !!a.gemini !== !!b.gemini) return a.gemini ? 1 : -1
-    if (key === 'remain' && a.gemini && b.gemini) return deadCmp(a, b)
+    if (key === 'expiry') {
+      const ea = subscriptionSortKey(a)
+      const eb = subscriptionSortKey(b)
+      if ((ea == null) !== (eb == null)) return ea == null ? 1 : -1
+      if (ea == null && eb == null) return deadCmp(a, b)
+      if (ea !== eb) return sign * ((ea ?? 0) - (eb ?? 0))
+      return deadCmp(a, b)
+    }
+    if (key === 'slot') {
+      return sign * compareSlotOrder(a, b)
+    }
+    if (key === 'remain') {
+      const ua = Boolean(a.gemini && !windowProbed(a, '5h'))
+      const ub = Boolean(b.gemini && !windowProbed(b, '5h'))
+      if (ua !== ub) return ua ? 1 : -1
+      if (ua && ub) return deadCmp(a, b)
+    }
     const av = val(a)
     const bv = val(b)
     if (typeof av === 'string' || typeof bv === 'string') {
-      return sign * String(av).localeCompare(String(bv))
+      const cmp = String(av).localeCompare(String(bv), undefined, {
+        numeric: true,
+      })
+      return cmp ? sign * cmp : compareSlotOrder(a, b)
     }
-    return sign * (av - bv)
+    const diff = av - bv
+    return diff ? sign * diff : compareSlotOrder(a, b)
   })
 }
 
@@ -182,6 +202,8 @@ export function filterVms(
     if (filter !== 'all' && zoneOf(vm) !== filter) return false
     if (!needle) return true
     const hay = [
+      slotCodeOf(vm),
+      slotRawEmail(vm),
       vm.name,
       vm.id,
       vm.email,
@@ -189,8 +211,14 @@ export function filterVms(
       vm.zone,
       vm.kernel,
       vm.proxy_id,
+      vm.supplier_id,
+      vm.supplier_name,
+      vm.supplier?.supplier_email,
+      vm.supplier?.supplier_tier,
+      vm.subscription_expires_at,
+      vm.chatgpt_subscription_active_until,
       claudeTier(vm).label,
-      vm.gemini ? 'Gemini Google craganti' : platformLabel(vm),
+      vm.gemini ? 'Gemini Google CRAGGemini craganti' : platformLabel(vm),
       credTypeLabel(credTypeOf(vm)),
     ]
       .map((x) => String(x || '').toLowerCase())

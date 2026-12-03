@@ -11,12 +11,30 @@
  * 仍服务于错误归集与导出，由 `types/panel-logs.ts` 描述。
  */
 
+/** 安全脱敏后的标量错误诊断字段（upstream_type / #1705 续传恢复字段 / 410 reason / 风控 JEV 分数）。 */
+export type LogErrorDetails = Record<string, string | number | boolean>
+
+/** 拦截网关单次裁决结构（usage_logs.intercept）。 */
+export type InterceptVerdict = {
+  kind: 'pass' | 'block'
+  by: string
+  keyword?: string
+  rule?: string
+  route?: { kind: string; target: string; score?: number }
+}
+
 /** 单次上游尝试，`request_attempts` 直出，按 `attemptNumber` 升序构成供应商链。 */
 export type ProviderChainItem = {
   attemptNumber: number
   vmId: string | null
   /** 槽位展示名（`vms.name`），缺失回落 vmId。 */
   vmName: string | null
+  /** 槽位短编号（`vm-a-01` / `vm-c-01` / `g-01`）。 */
+  vmCode?: string | null
+  /** 槽位对应账号邮箱。 */
+  vmEmail?: string | null
+  /** 槽位展示标题（后端汇总，供详情/提示用）。 */
+  vmDisplayName?: string | null
   accountId: string | null
   /** 账号展示名：email → name → accountId。 */
   providerName: string | null
@@ -26,11 +44,20 @@ export type ProviderChainItem = {
   upstreamStatus: number | null
   /** 错误归属域：client / provider / platform。 */
   errorScope: string | null
+  errorCode?: string | null
+  upstreamType?: string | null
+  errorDetails?: LogErrorDetails | null
   /** 本次尝试的终态（success / exhausted / cooldown / …）。 */
   terminalState: string | null
   action: string | null
   /** 该次尝试是否已把响应提交给下游（= 最终服务方）。 */
   downstreamCommitted: boolean
+  /** 网关发给槽位内核的单跳 request_id，用于对照 `docker logs kin-NN`。 */
+  hopRequestId?: string | null
+  providerRunId?: string | null
+  providerTurnId?: string | null
+  providerAttemptId?: number | null
+  providerRequestId?: string | null
   /** 调度总耗时，包含实际排队；历史记录没有拆分。 */
   waitMs: number | null
   queueWaitMs: number | null
@@ -89,11 +116,35 @@ export type ReasoningEffort =
   | 'max'
   | 'ultra'
 
+/** 进行中请求（Redis 实时态）元数据。全部可选，向后兼容。 */
+export type UsageLogLiveMeta = {
+  phase?: string
+  attempt_count?: number
+  attemptCount?: number
+  started_at?: number
+  startedAt?: number
+  ttft_ms?: number | null
+  ttftMs?: number | null
+  vm_id?: string | null
+  vmId?: string | null
+  vm_code?: string | null
+  vmCode?: string | null
+  account_id?: string | null
+  accountId?: string | null
+  active_provider?: string | null
+  activeProvider?: string | null
+}
+
 /** 滚动日志的一行。`null` = 本行该字段为空（vm2api 不产出的 hub 字段已整体删去）。 */
 export type UsageLogRow = {
   /** `usage_logs.id`（`log_<12hex>`），游标 tiebreaker。 */
   id: string
   requestId: string | null
+  /** 是否仍在处理中（Redis 在飞请求合并到第 1 页顶部时为 true）。 */
+  in_flight?: boolean
+  inFlight?: boolean
+  /** 进行中请求的实时阶段与当前尝试节点。 */
+  _live?: UsageLogLiveMeta | null
   /** ISO-8601，请求完成时刻。 */
   createdAt: string
   userId: string | null
@@ -116,6 +167,9 @@ export type UsageLogRow = {
   accountId: string | null
   vmId: string | null
   vmName: string | null
+  vmCode?: string | null
+  vmEmail?: string | null
+  vmDisplayName?: string | null
   /** 计费/生效模型。 */
   model: string | null
   /** 客户端请求的模型（重定向前，`requested_model`）。 */
@@ -183,6 +237,10 @@ export type UsageLogRow = {
   errorOwner: 'client' | 'provider' | 'platform' | null
   errorCode: string | null
   errorMessage: string | null
+  upstreamType?: string | null
+  errorDetails?: LogErrorDetails | null
+  /** 网关裁决 JSON（via / keyword / rule / route）。 */
+  intercept?: InterceptVerdict | null
   /** classifyJev 实际 POST 的 state。送审上下文，不是模型指出的命中句。 */
   jevState: string | null
 
@@ -199,6 +257,17 @@ export type UsageLogRow = {
   specialSettings: SpecialSetting[]
   /** 列表接口按页一次性批量带出（单条 IN 查询），无尝试记录时为 `[]`。 */
   providerChain: ProviderChainItem[]
+  /** 折叠进本请求的零 token 工具续接明细（有合并时非空）。 */
+  toolContinuations?: ToolContinuationItem[]
+}
+
+/** 被折叠进父请求的零 token 本地工具续接记录（Gemini ACP 多工具派发）。 */
+export type ToolContinuationItem = {
+  requestId: string | null
+  ts: string | null
+  durationMs: number | null
+  conversationId: string | null
+  tools: string[]
 }
 
 /** 游标：按 `(created_at DESC, id DESC)` 键集分页。 */
@@ -235,6 +304,12 @@ export type UsageLogFilters = {
   endpoint?: string
   /** (`protocol`) */
   protocol?: string
+  /** (`via`) 精确匹配路由/拦截器标签（如 jev / hard-regex / refusal-guard / distill-detect）。 */
+  via?: string
+  /** (`final_state`) 精确匹配终态（如 policy_blocked / refusal_device / refusal_session）。 */
+  finalState?: string
+  /** (`upstream_risk_errors=1`) 上游 400/401/403/422 风险与错误诊断行。 */
+  upstreamRiskErrors?: boolean
   /** (`status_code`) 精确状态码。 */
   statusCode?: number
   /** (`exclude_status_200=1`) 只看非 2xx；与 statusCode 互斥，后者优先。 */
@@ -287,7 +362,13 @@ export type UsageLogsSummary = {
 export type UsageLogFilterOptions = {
   users: { id: string; name: string }[]
   keys: { id: string; name: string; userId: string | null }[]
-  vms: { id: string; name: string }[]
+  vms: {
+    id: string
+    name: string
+    code?: string | null
+    email?: string | null
+    provider?: string | null
+  }[]
   accounts: { id: string; name: string }[]
   models: string[]
   protocols: string[]
@@ -298,7 +379,7 @@ export type UsageLogFilterOptions = {
 /** `GET /api/panel/usage-logs/session-suggestions?q=&limit=` 的 `data`：出站会话 id 前缀匹配，最新优先。 */
 export type UsageLogSessionSuggestions = string[]
 
-/** 近 N 分钟内有请求的出站会话（vm2api 只在请求完成时落库，没有「进行中」态）。 */
+/** 近 N 分钟内有请求（含进行中请求）的出站会话。 */
 export type ActiveSession = {
   sessionId: string
   /** 窗口内仅 1 次请求且无工具（旁路请求），不与其它会话合并。 */
@@ -310,6 +391,9 @@ export type ActiveSession = {
   providerName: string | null
   vmId: string | null
   vmName: string | null
+  vmCode?: string | null
+  vmEmail?: string | null
+  vmDisplayName?: string | null
   model: string | null
   /** 该会话首/末次请求完成时刻（ISO）。 */
   firstAt: string
@@ -319,6 +403,12 @@ export type ActiveSession = {
   lastDurationMs: number | null
   totalTokens: number
   totalCost: number
+  /** 该会话当前是否有进行中的请求。 */
+  in_progress?: boolean
+  inProgress?: boolean
+  /** 该会话当前在飞请求并发数。 */
+  inflight_count?: number
+  inflightCount?: number
 }
 
 /** `GET /api/panel/usage-logs/active-sessions?minutes=5&limit=50` 的 `data`。 */

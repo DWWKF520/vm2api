@@ -9,9 +9,17 @@
  * Shape: `web/src/types/panel-usage-logs.ts`.
  */
 
-import { getDb } from '../database.mjs'
-import { DEFAULT_MUTED_ERROR_CLASSES, enrichLogRow, excludeErrorClassSql } from '../../admin/error-class.mjs'
+import { getDb, getPgPool, isDbOpen } from '../database.mjs'
+import { getCacheRuntime } from '../../cache/index.mjs'
+import {
+  DEFAULT_MUTED_ERROR_CLASSES,
+  enrichLogRow,
+  excludeErrorClassSql,
+  isErrorRow,
+} from '../../admin/error-class.mjs'
 import { reportTimezone, zonedDayStartMs } from '../../core/timezone.mjs'
+import { THIRD_PARTY_CLIENT_SESSION_ID, modelMismatch } from '../../protocol/log-fields.mjs'
+import { evidenceSummaryBelongsToOwner, getRefusalEvidence } from './refusal-evidence-logs-repo.mjs'
 import {
   ERROR_PRED,
   PROMPT_TOKENS_SQL,
@@ -19,6 +27,8 @@ import {
   ownerPred,
   totalTokens as rowTotalTokens,
 } from './usage-log-preds.mjs'
+import { decodeSlotIdentityRow, listSlotIdentitiesByIdsPgAsync } from './slot-identities-repo.mjs'
+import { rawIdFromSlotId } from '../../vm/slot-code.mjs'
 
 const LIST_LIMIT_DEFAULT = 50
 const LIST_LIMIT_MAX = 100
@@ -30,8 +40,8 @@ const SCAN_CAP = 2000
 const SUMMARY_SCAN_CAP = 5000
 /** Recent rows mined for distinct filter values / empty-prefix session suggestions. */
 const RECENT_SCAN = 5000
-/** One conversation = the caller's session id; rows without one fall back to the outbound id. */
-const CONVERSATION_KEY_SQL = "COALESCE(NULLIF(session_id, ''), outbound_session_id)"
+/** One conversation = the caller's session id; rows without one (or tagged as third-party) fall back to the outbound id. */
+const CONVERSATION_KEY_SQL = `COALESCE(NULLIF(NULLIF(session_id, ''), '${THIRD_PARTY_CLIENT_SESSION_ID}'), outbound_session_id)`
 const OPTION_LIMIT = 200
 const EXPORT_LIMIT_DEFAULT = 2000
 const EXPORT_LIMIT_MAX = 5000
@@ -39,12 +49,26 @@ const EXPORT_LIMIT_MAX = 5000
 const EXPORT_SCAN_CAP = 10000
 const DEFAULT_VIA = 'go-worker-pool'
 const FAILED_ONLY_PRED = `((status IS NULL OR status < 200 OR status >= 300) OR (final_state IS NOT NULL AND final_state != '' AND final_state != 'verified') OR ${ERROR_PRED})`
+const ENTITY_NAMES_TTL_MS = 60_000
+const OWNER_KEYS_TTL_MS = 30_000
+const OWNER_KEYS_L1_TTL_MS = 15_000
+const OWNER_KEYS_KEY_PREFIX = 'entity:names:api_keys:owner-keys:'
+const OWNER_KEYS_INVALIDATION_PREFIXES = ['entity:', 'entity:names:', 'entity:names:api_keys:']
+const ACTIVE_SESSIONS_FRESH_TTL_MS = 5_000
+const ACTIVE_SESSIONS_HARD_TTL_MS = 15_000
+const OVERVIEW_FRESH_TTL_MS = 5_000
+const OVERVIEW_HARD_TTL_MS = 15_000
+const FILTER_OPTIONS_FRESH_TTL_MS = 60_000
+const FILTER_OPTIONS_HARD_TTL_MS = 180_000
+const UPSTREAM_RISK_STATUSES = new Set([400, 401, 403, 422])
+const GENERIC_LIVE_PROVIDERS = new Set(['claude', 'anthropic', 'openai', 'codex', 'gemini'])
 
 const BLOCKED_STATES = {
   distill_blocked: 'distill',
   refusal_guard: 'refusal_guard',
   refusal_similar: 'refusal_guard',
   refusal_device: 'refusal_guard',
+  refusal_session: 'refusal_guard',
   policy_blocked: 'policy',
 }
 
@@ -79,32 +103,311 @@ function placeholders(list) {
   return list.map(() => '?').join(', ')
 }
 
+const NAME_TABLE_QUERIES = {
+  users: {
+    sql: 'SELECT id, username, email FROM users WHERE id IN ($IN)',
+    pgSql: 'SELECT id, username, email FROM users WHERE id = ANY($1::text[])',
+    nameOf: (r) => r.username || r.email || r.id,
+  },
+  api_keys: {
+    sql: 'SELECT id, name FROM api_keys WHERE id IN ($IN)',
+    pgSql: 'SELECT id, name FROM api_keys WHERE id = ANY($1::text[])',
+    nameOf: (r) => r.name || r.id,
+  },
+  vms: {
+    sql: 'SELECT id, name FROM vms WHERE id IN ($IN)',
+    pgSql: 'SELECT id, name FROM vms WHERE id = ANY($1::text[])',
+    nameOf: (r) => r.name || r.id,
+  },
+  accounts: {
+    sql: 'SELECT id, email, name FROM accounts WHERE id IN ($IN)',
+    pgSql: 'SELECT id, email, name FROM accounts WHERE id = ANY($1::text[])',
+    nameOf: (r) => r.email || r.name || r.id,
+  },
+}
+
+function resolveCacheRuntime(explicitCache = null) {
+  if (explicitCache) return explicitCache
+  try {
+    return getCacheRuntime()
+  } catch {
+    return null
+  }
+}
+
 /**
- * Batched display names for one page / one aggregate. One IN query per entity
- * kind so a page of 100 rows costs at most four lookups.
+ * Only share the process-global L1/L2 cache for the live singleton DB (or PG)
+ * or an explicitly injected cache runtime — prevents isolated unit-test DBs
+ * with identical fixture IDs (`u1`/`k1`/`vm-a`) from cross-polluting each other.
  */
-export function lookupNames(db, { userIds = [], keyIds = [], vmIds = [], accountIds = [] } = {}) {
-  const pick = (sql, ids, nameOf) => {
+function shouldUseSharedCache(db, explicitCache = null) {
+  if (explicitCache) return true
+  if (!db) return false
+  if (db.engine === 'postgres') return true
+  return isDbOpen() && db === getDb()
+}
+
+function dbLoadEntityNames(db, table, ids) {
+  const cfg = NAME_TABLE_QUERIES[table]
+  const map = new Map()
+  const list = uniq(ids)
+  if (!cfg || !list.length || !db?.prepare) return map
+  for (const r of db.prepare(cfg.sql.replace('$IN', placeholders(list))).all(...list)) {
+    map.set(String(r.id), cfg.nameOf(r))
+  }
+  return map
+}
+
+async function dbLoadEntityNamesAsync(db, table, ids) {
+  const cfg = NAME_TABLE_QUERIES[table]
+  const list = uniq(ids)
+  if (!cfg || !list.length) return new Map()
+  if (db?.engine === 'postgres') {
+    const pgPool = getPgPool()
+    if (pgPool && typeof pgPool.query === 'function') {
+      const map = new Map()
+      const res = await pgPool.query(cfg.pgSql, [list.map(String)])
+      for (const r of res?.rows || []) {
+        map.set(String(r.id), cfg.nameOf(r))
+      }
+      return map
+    }
+  }
+  return dbLoadEntityNames(db, table, list)
+}
+
+const PROVIDER_SORT_ORDER = { anthropic: 0, openai: 1, gemini: 2 }
+
+function isGeminiRawId(val) {
+  if (val == null) return false
+  const s = String(val).trim()
+  return s.startsWith('gemini:') || s.startsWith('gemini-') || s.startsWith('gmock-')
+}
+
+function expandSlotLookupIds(ids = []) {
+  const out = []
+  const seen = new Set()
+  const add = (val) => {
+    if (val == null) return
+    const s = String(val).trim()
+    if (!s || seen.has(s)) return
+    seen.add(s)
+    out.push(s)
+  }
+  for (const id of ids || []) {
+    if (id == null) continue
+    const s = String(id).trim()
+    if (!s) continue
+    add(s)
+    if (s.startsWith('gemini:')) {
+      add(rawIdFromSlotId(s))
+    } else if (s.startsWith('gemini-') || s.startsWith('gmock-')) {
+      add(`gemini:${s}`)
+    }
+  }
+  return out
+}
+
+export function loadSlotIdentitiesMap(db, ids = []) {
+  const map = new Map()
+  const list = expandSlotLookupIds(ids)
+  if (!list.length || !db?.prepare) return map
+  try {
+    const ph = placeholders(list)
+    const rows = db
+      .prepare(
+        `SELECT slot_id, raw_id, provider, slot_seq, slot_code, email, display_name, active, created_at, updated_at FROM slot_identities WHERE slot_id IN (${ph}) OR raw_id IN (${ph}) ORDER BY active DESC, updated_at DESC`,
+      )
+      .all(...list, ...list)
+    for (const raw of rows) {
+      const decoded = decodeSlotIdentityRow(raw)
+      if (!decoded) continue
+      if (!map.has(decoded.slot_id)) map.set(decoded.slot_id, decoded)
+      if (!map.has(decoded.raw_id)) map.set(decoded.raw_id, decoded)
+    }
+  } catch {}
+  return map
+}
+
+export async function loadSlotIdentitiesMapAsync(db, ids = []) {
+  const list = expandSlotLookupIds(ids)
+  if (!list.length) return new Map()
+  if (db?.engine === 'postgres') {
+    const pgPool = getPgPool()
+    if (pgPool && typeof pgPool.query === 'function') {
+      try {
+        return await listSlotIdentitiesByIdsPgAsync(pgPool, list)
+      } catch {
+        return new Map()
+      }
+    }
+  }
+  return loadSlotIdentitiesMap(db, list)
+}
+
+export function lookupSlotFromMap(slotsMap, vmId, accountId = null) {
+  if (!(slotsMap instanceof Map) || !slotsMap.size) return null
+  const tryKey = (val) => {
+    if (val == null) return null
+    const s = String(val).trim()
+    if (!s) return null
+    const direct = slotsMap.get(s)
+    if (direct) return direct
+    if (s.startsWith('gemini:')) {
+      return slotsMap.get(rawIdFromSlotId(s)) || null
+    }
+    if (s.startsWith('gemini-') || s.startsWith('gmock-')) {
+      return slotsMap.get(`gemini:${s}`) || null
+    }
+    return null
+  }
+  const fromVm = tryKey(vmId)
+  if (fromVm) return fromVm
+  if (accountId != null && isGeminiRawId(accountId)) {
+    return tryKey(accountId)
+  }
+  return null
+}
+
+function resolveLogSlotView(vmId, accountId, names) {
+  const slot = lookupSlotFromMap(names?.slots, vmId, accountId)
+  const vmCode = slot?.slot_code || null
+  const rawVmName = vmId ? (names?.vms?.get(String(vmId)) ?? null) : null
+  const rawAccountName = accountId ? (names?.accounts?.get(String(accountId)) ?? null) : null
+  const vmDisplayName = slot?.display_name || (rawVmName && !isGeminiRawId(rawVmName) ? rawVmName : null)
+  const vmEmail =
+    slot?.email || (rawAccountName && String(rawAccountName).includes('@') ? String(rawAccountName) : null) || null
+  const vmName = vmId ? (vmCode ?? rawVmName ?? String(vmId)) : vmCode
+  let providerName = null
+  if (accountId) {
+    if (rawAccountName) {
+      providerName = rawAccountName
+    } else if (slot?.email) {
+      providerName = slot.email
+    } else if (isGeminiRawId(accountId) && vmCode) {
+      providerName = vmCode
+    } else {
+      providerName = String(accountId)
+    }
+  } else if (slot?.email) {
+    providerName = slot.email
+  }
+  return { vmCode, vmEmail, vmDisplayName, vmName, providerName }
+}
+
+function buildVmFilterOptions(vmIds, names) {
+  const items = (vmIds || []).map((rawId) => {
+    const id = String(rawId)
+    const slot = lookupSlotFromMap(names?.slots, id)
+    const rawVmName = names?.vms?.get(id) ?? null
+    const code = slot?.slot_code || null
+    const email = slot?.email || null
+    const provider = slot?.provider || (isGeminiRawId(id) ? 'gemini' : null)
+    const name = code || rawVmName || id
+    return {
+      id,
+      name,
+      code,
+      email,
+      provider,
+      _seq: slot?.slot_seq ?? null,
+    }
+  })
+  items.sort((a, b) => {
+    const pa = a.provider && a.provider in PROVIDER_SORT_ORDER ? PROVIDER_SORT_ORDER[a.provider] : 99
+    const pb = b.provider && b.provider in PROVIDER_SORT_ORDER ? PROVIDER_SORT_ORDER[b.provider] : 99
+    if (pa !== pb) return pa - pb
+    const sa = Number.isFinite(a._seq) ? a._seq : Number.POSITIVE_INFINITY
+    const sb = Number.isFinite(b._seq) ? b._seq : Number.POSITIVE_INFINITY
+    if (sa !== sb) return sa - sb
+    return a.id.localeCompare(b.id)
+  })
+  return items.map(({ _seq, ...rest }) => rest)
+}
+
+export function enrichExportRows(db, items = [], { cache = null } = {}) {
+  if (!Array.isArray(items) || !items.length) return items || []
+  const names = lookupNames(
+    db,
+    {
+      vmIds: items.map((r) => r?.vm_id),
+      accountIds: items.map((r) => r?.final_account_id || r?.account_id),
+    },
+    { cache },
+  )
+  return items.map((row) => {
+    const accountId = row?.final_account_id || row?.account_id || null
+    const slotView = resolveLogSlotView(row?.vm_id, accountId, names)
+    return {
+      ...row,
+      vm_code: slotView.vmCode,
+      account_email: slotView.vmEmail,
+    }
+  })
+}
+
+/**
+ * Batched display names for one page / one aggregate. Uses `EntityCache` L1
+ * (60s TTL, auto-invalidated on table mutations) when backed by the shared DB
+ * or an explicit cache runtime, falling back to one IN query per missing entity kind.
+ */
+export function lookupNames(
+  db,
+  { userIds = [], keyIds = [], vmIds = [], accountIds = [] } = {},
+  { cache = null, bypass = false } = {},
+) {
+  const useCache = !bypass && shouldUseSharedCache(db, cache)
+  const entity = useCache ? resolveCacheRuntime(cache)?.entity : null
+  const resolve = (table, ids) => {
     const list = uniq(ids)
-    const map = new Map()
-    if (!list.length) return map
-    for (const r of db.prepare(sql.replace('$IN', placeholders(list))).all(...list)) map.set(r.id, nameOf(r))
-    return map
+    if (!list.length) return new Map()
+    if (entity && typeof entity.getEntityNamesSync === 'function') {
+      return entity.getEntityNamesSync(table, list, (missing) => dbLoadEntityNames(db, table, missing), {
+        ttlMs: ENTITY_NAMES_TTL_MS,
+      })
+    }
+    return dbLoadEntityNames(db, table, list)
   }
+  const slotQueryIds = [...(vmIds || []), ...(accountIds || []).filter(isGeminiRawId)]
   return {
-    users: pick(
-      'SELECT id, username, email FROM users WHERE id IN ($IN)',
-      userIds,
-      (r) => r.username || r.email || r.id,
-    ),
-    keys: pick('SELECT id, name FROM api_keys WHERE id IN ($IN)', keyIds, (r) => r.name || r.id),
-    vms: pick('SELECT id, name FROM vms WHERE id IN ($IN)', vmIds, (r) => r.name || r.id),
-    accounts: pick(
-      'SELECT id, email, name FROM accounts WHERE id IN ($IN)',
-      accountIds,
-      (r) => r.email || r.name || r.id,
-    ),
+    users: resolve('users', userIds),
+    keys: resolve('api_keys', keyIds),
+    vms: resolve('vms', vmIds),
+    accounts: resolve('accounts', accountIds),
+    slots: loadSlotIdentitiesMap(db, slotQueryIds),
   }
+}
+
+/**
+ * Async L1 + Redis L2 batched entity name resolver (`EntityCache.getEntityNames`).
+ * Collapses repeated 5s log polling name lookups from 4 PG queries down to 0 on cache hits.
+ */
+export async function lookupNamesAsync(
+  db,
+  { userIds = [], keyIds = [], vmIds = [], accountIds = [] } = {},
+  { cache = null, bypass = false } = {},
+) {
+  const useCache = !bypass && shouldUseSharedCache(db, cache)
+  const entity = useCache ? resolveCacheRuntime(cache)?.entity : null
+  const resolve = async (table, ids) => {
+    const list = uniq(ids)
+    if (!list.length) return new Map()
+    if (entity && typeof entity.getEntityNames === 'function') {
+      return entity.getEntityNames(table, list, (missing) => dbLoadEntityNamesAsync(db, table, missing), {
+        ttlMs: ENTITY_NAMES_TTL_MS,
+      })
+    }
+    return dbLoadEntityNamesAsync(db, table, list)
+  }
+  const slotQueryIds = [...(vmIds || []), ...(accountIds || []).filter(isGeminiRawId)]
+  const [users, keys, vms, accounts, slots] = await Promise.all([
+    resolve('users', userIds),
+    resolve('api_keys', keyIds),
+    resolve('vms', vmIds),
+    resolve('accounts', accountIds),
+    loadSlotIdentitiesMapAsync(db, slotQueryIds),
+  ])
+  return { users, keys, vms, accounts, slots }
 }
 
 function cacheTtlApplied(row) {
@@ -134,13 +437,24 @@ function costBreakdown(row) {
   }
 }
 
+/** Re-evaluate stored mismatch=1 rows so legacy Gemini tier-suffix rows do not falsely flag as redirected. */
+function effectiveModelMismatch(row) {
+  if (row.model_mismatch == null) return null
+  const stored = Number(row.model_mismatch)
+  if (stored !== 1) return stored
+  const requested = row.requested_model || row.model
+  const upstream = row.upstream_model
+  if (requested && upstream && modelMismatch(requested, upstream) === 0) return 0
+  return stored
+}
+
 /** Switches that changed how this request was served. Fixed order; the UI does not sort. */
 function specialSettings(row) {
   const out = []
   if (row.stream) out.push({ key: 'stream', label: '流式' })
   if (row.has_tools) out.push({ key: 'tools', label: '工具调用' })
   if (row.log_mode === 'debug') out.push({ key: 'debug', label: '调试采样' })
-  if (row.model_mismatch === 1)
+  if (effectiveModelMismatch(row) === 1)
     out.push({ key: 'mismatch', label: '模型重定向', value: `${row.requested_model} → ${row.upstream_model}` })
   if (row.speed === 'fast') out.push({ key: 'fast', label: 'Fast 模式', value: row.speed })
   if (row.service_tier === 'priority') out.push({ key: 'priority', label: 'Priority', value: row.service_tier })
@@ -158,14 +472,104 @@ function blockedBy(row) {
   return null
 }
 
+function parseErrorDetails(value) {
+  if (value == null || value === '') return null
+  if (typeof value === 'object' && !Array.isArray(value)) return value
+  try {
+    const parsed = JSON.parse(String(value))
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null
+  } catch {
+    return null
+  }
+}
+
+function parseToolContinuations(recordJson) {
+  if (!recordJson) return []
+  try {
+    const rec = typeof recordJson === 'string' ? JSON.parse(recordJson) : recordJson
+    const raw = rec?.hop_meta?.tool_continuations
+    if (!Array.isArray(raw) || !raw.length) return []
+    const out = []
+    for (const item of raw) {
+      if (!item || typeof item !== 'object') continue
+      const tools = Array.isArray(item.tools)
+        ? item.tools.map((t) => (typeof t === 'string' ? t.trim() : '')).filter(Boolean)
+        : []
+      out.push({
+        requestId: typeof item.request_id === 'string' && item.request_id.trim() ? item.request_id.trim() : null,
+        ts: isoOrNull(item.ts),
+        durationMs: nullableNum(item.duration_ms),
+        conversationId:
+          typeof item.conversation_id === 'string' && item.conversation_id.trim() ? item.conversation_id.trim() : null,
+        tools,
+      })
+    }
+    return out
+  } catch {
+    return []
+  }
+}
+
+// Only the CRAGGemini route folds 0-token local tool drains into a parent row (`merge_into_request_id`),
+// and those parent rows always record `via = 'craggemini'`. Querying every `has_tools` row would pull and
+// JSON-parse multi-MB `record_json` debug payloads on the main thread for non-Gemini tool turns on every poll.
+function candidateToolContinuationRequestIds(rows) {
+  return uniq((rows || []).filter((r) => r?.request_id && r.via === 'craggemini').map((r) => String(r.request_id)))
+}
+
+const TOOL_CONTINUATIONS_LIKE = '%"tool_continuations"%'
+
+function loadToolContinuations(db, rows) {
+  const map = new Map()
+  const ids = candidateToolContinuationRequestIds(rows)
+  if (!ids.length || !db?.prepare) return map
+  try {
+    const dbgRows = db
+      .prepare(
+        `SELECT request_id, record_json FROM request_log_debug WHERE request_id IN (${placeholders(ids)}) AND record_json LIKE ?`,
+      )
+      .all(...ids, TOOL_CONTINUATIONS_LIKE)
+    for (const r of dbgRows) {
+      const list = parseToolContinuations(r?.record_json)
+      if (list.length) map.set(String(r.request_id), list)
+    }
+  } catch {}
+  return map
+}
+
+async function loadToolContinuationsAsync(db, rows) {
+  const map = new Map()
+  const ids = candidateToolContinuationRequestIds(rows)
+  if (!ids.length) return map
+  if (db?.engine === 'postgres') {
+    const pgPool = getPgPool()
+    if (pgPool) {
+      try {
+        const res = await pgPool.query(
+          'SELECT request_id, record_json FROM request_log_debug WHERE request_id = ANY($1::text[]) AND record_json LIKE $2',
+          [ids, TOOL_CONTINUATIONS_LIKE],
+        )
+        for (const r of res?.rows || []) {
+          const list = parseToolContinuations(r?.record_json)
+          if (list.length) map.set(String(r.request_id), list)
+        }
+        return map
+      } catch {}
+    }
+  }
+  return loadToolContinuations(db, rows)
+}
+
 /** Raw `usage_logs` row (already `enrichLogRow`-ed) + batched names → `UsageLogRow`. */
-export function toUsageLogRow(row, names, chain = []) {
+export function toUsageLogRow(row, names, chain = [], toolContinuations = []) {
   const accountId = row.final_account_id || row.account_id || null
   const inputTokens = num(row.input_tokens)
   const outputTokens = num(row.output_tokens)
   const cacheCreation = nullableNum(row.cache_creation_tokens)
   const cacheRead = num(row.cache_read_tokens)
   const blocked = blockedBy(row)
+  const errorDetails = parseErrorDetails(row.error_details)
+  const slotView = resolveLogSlotView(row.vm_id, accountId, names)
   return {
     id: row.id,
     requestId: row.request_id ?? null,
@@ -177,14 +581,17 @@ export function toUsageLogRow(row, names, chain = []) {
     sessionId: row.outbound_session_id ?? null,
     /** What the caller sent; differs from sessionId whenever the gateway rebuilt it. */
     clientSessionId: row.session_id ?? null,
-    providerName: accountId ? (names.accounts.get(accountId) ?? accountId) : null,
+    providerName: slotView.providerName,
     accountId,
     vmId: row.vm_id ?? null,
-    vmName: row.vm_id ? (names.vms.get(row.vm_id) ?? row.vm_id) : null,
+    vmName: slotView.vmName,
+    vmCode: slotView.vmCode,
+    vmEmail: slotView.vmEmail,
+    vmDisplayName: slotView.vmDisplayName,
     model: row.model ?? null,
     originalModel: row.requested_model ?? null,
     actualResponseModel: row.upstream_model ?? null,
-    modelMismatch: row.model_mismatch == null ? null : Number(row.model_mismatch),
+    modelMismatch: effectiveModelMismatch(row),
     endpoint: row.path ?? null,
     protocol: row.protocol ?? null,
     method: row.method ?? null,
@@ -221,12 +628,15 @@ export function toUsageLogRow(row, names, chain = []) {
     inboundDeviceId: row.inbound_device_id ?? null,
     upstreamStatus: nullableNum(row.upstream_status),
     upstream400Message: row.upstream_400_message ?? null,
+    intercept: parseErrorDetails(row.intercept),
     jevState: row.jev_state || null,
     errorClass: row.error_class ?? null,
     errorLabel: row.error_label ?? null,
     errorOwner: row.error_owner ?? null,
     errorCode: row.error_code || null,
     errorMessage: row.error_message || null,
+    upstreamType: row.upstream_type ?? errorDetails?.upstream_type ?? null,
+    errorDetails,
     blockedBy: blocked,
     blockedReason: blocked ? row.error_message || row.error_label || null : null,
     userAgent: row.user_agent || null,
@@ -234,6 +644,7 @@ export function toUsageLogRow(row, names, chain = []) {
     apiKeyPresented: row.api_key_presented || null,
     specialSettings: specialSettings(row),
     providerChain: chain,
+    ...(Array.isArray(toolContinuations) && toolContinuations.length > 0 ? { toolContinuations } : {}),
   }
 }
 
@@ -256,19 +667,32 @@ function attemptWithinRow(attempt, row) {
 }
 
 function toProviderChainItem(r, names) {
+  const errorDetails = parseErrorDetails(r.error_details_json)
+  const slotView = resolveLogSlotView(r.vm_id, r.account_id, names)
   return {
     attemptNumber: num(r.attempt_no),
     vmId: r.vm_id ?? null,
-    vmName: r.vm_id ? (names.vms.get(r.vm_id) ?? r.vm_id) : null,
+    vmName: slotView.vmName,
+    vmCode: slotView.vmCode,
+    vmEmail: slotView.vmEmail,
+    vmDisplayName: slotView.vmDisplayName,
     accountId: r.account_id ?? null,
-    providerName: r.account_id ? (names.accounts.get(r.account_id) ?? r.account_id) : null,
+    providerName: slotView.providerName,
     model: r.model ?? null,
     selectionReason: r.selection_reason ?? null,
     upstreamStatus: nullableNum(r.upstream_status),
     errorScope: r.error_scope ?? null,
+    errorCode: r.error_code ?? null,
+    upstreamType: r.upstream_type ?? errorDetails?.upstream_type ?? null,
+    errorDetails,
     terminalState: r.terminal_state ?? null,
     action: r.action ?? null,
     downstreamCommitted: !!r.downstream_committed,
+    hopRequestId: r.hop_request_id ?? null,
+    providerRunId: r.provider_run_id ?? null,
+    providerTurnId: r.provider_turn_id ?? null,
+    providerAttemptId: nullableNum(r.provider_attempt_id),
+    providerRequestId: r.provider_request_id ?? null,
     waitMs: nullableNum(r.wait_ms),
     queueWaitMs: nullableNum(r.queue_wait_ms),
     schedulingMs: nullableNum(r.scheduling_ms),
@@ -302,9 +726,10 @@ function mutedClasses(filters, defaults) {
  * Query-string filters (snake_case, see `UsageLogFilters`) → SQL fragment +
  * the JS predicate for what SQL cannot express (read-time error classes).
  */
-function buildFilter(filters, defaultMuted) {
+function buildFilter(filters, defaultMuted, { splitOr = false } = {}) {
   const where = []
   const params = []
+  let orSplit = null
   const own = ownerPred(filters.owner_user_id)
   if (own.sql) {
     where.push(own.sql)
@@ -325,15 +750,26 @@ function buildFilter(filters, defaultMuted) {
   }
   eq('path', filters.endpoint)
   eq('protocol', filters.protocol)
-  if (filters.upstream_400) where.push('upstream_status = 400')
+  eq('via', filters.via)
+  eq('final_state', filters.final_state)
+  if (filters.upstream_risk_errors) where.push('upstream_status IN (400, 401, 403, 422)')
+  else if (filters.upstream_400) where.push('upstream_status = 400')
   eq('request_id', filters.request_id)
   if (filters.account_id) {
-    where.push('(account_id = ? OR final_account_id = ?)')
-    params.push(filters.account_id, filters.account_id)
+    if (splitOr && !orSplit) {
+      orSplit = { colA: 'account_id', colB: 'final_account_id', value: String(filters.account_id) }
+    } else {
+      where.push('(account_id = ? OR final_account_id = ?)')
+      params.push(filters.account_id, filters.account_id)
+    }
   }
   if (filters.model) {
-    where.push('(model = ? OR requested_model = ?)')
-    params.push(filters.model, filters.model)
+    if (splitOr && !orSplit) {
+      orSplit = { colA: 'model', colB: 'requested_model', value: String(filters.model) }
+    } else {
+      where.push('(model = ? OR requested_model = ?)')
+      params.push(filters.model, filters.model)
+    }
   }
   const statusCode = clampInt(filters.status_code, 0, 999, null)
   if (statusCode != null) {
@@ -345,7 +781,7 @@ function buildFilter(filters, defaultMuted) {
   if (filters.model_mismatch) where.push('model_mismatch = 1')
   const minAttempts = clampInt(filters.min_attempt_count, 0, 1000, null)
   if (minAttempts != null) {
-    where.push('IFNULL(attempt_count, 0) >= ?')
+    where.push('COALESCE(attempt_count, 0) >= ?')
     params.push(minAttempts)
   }
   if (filters.debug_only) where.push("log_mode = 'debug'")
@@ -363,9 +799,11 @@ function buildFilter(filters, defaultMuted) {
     params.push(end)
   }
   if (filters.q) {
-    where.push('(path LIKE ? OR error_code LIKE ? OR error_message LIKE ? OR request_id LIKE ?)')
-    const like = `%${String(filters.q).slice(0, 100)}%`
-    params.push(like, like, like, like)
+    where.push(
+      '(LOWER(path) LIKE ? OR LOWER(error_code) LIKE ? OR LOWER(error_message) LIKE ? OR LOWER(request_id) LIKE ? OR LOWER(upstream_type) LIKE ?)',
+    )
+    const like = `%${String(filters.q).slice(0, 100).toLowerCase()}%`
+    params.push(like, like, like, like, like)
   }
   const errorClass = filters.error_class ? String(filters.error_class) : null
   if (errorClass) where.push(ERROR_PRED)
@@ -374,19 +812,30 @@ function buildFilter(filters, defaultMuted) {
   const excludeSql = excludeErrorClassSql(muted)
   if (excludeSql) where.push(excludeSql)
   const blocked = new Set(muted)
-  let keep = null
-  if (errorClass) keep = (row) => row.error_class === errorClass
-  else if (blocked.size) keep = (row) => !row.error_class || !blocked.has(row.error_class)
-  return { where, params, keep, sqlOnlySummary: !errorClass && muted.every((c) => c === 'auth') }
+  const predicates = []
+  if (errorClass) predicates.push((row) => row.error_class === errorClass)
+  else if (blocked.size) predicates.push((row) => !row.error_class || !blocked.has(row.error_class))
+  if (filters.model_mismatch) predicates.push((row) => effectiveModelMismatch(row) === 1)
+  const keep = predicates.length ? (row) => predicates.every((fn) => fn(row)) : null
+  return {
+    where,
+    params,
+    orSplit,
+    keep,
+    sqlOnlySummary: !errorClass && !filters.model_mismatch && muted.every((c) => c === 'auth'),
+  }
 }
 
 function exportRow(raw) {
   return enrichLogRow({
     ...raw,
+    model_mismatch: effectiveModelMismatch(raw),
     ts: raw.created_at,
     ip: raw.ip_address,
     stream: !!raw.stream,
     has_tools: raw.has_tools == null ? null : !!raw.has_tools,
+    upstream_type: raw.upstream_type ?? null,
+    error_details: parseErrorDetails(raw.error_details),
   })
 }
 
@@ -394,14 +843,377 @@ function whereSql(where) {
   return where.length ? `WHERE ${where.join(' AND ')}` : ''
 }
 
+function conversationKeyOf(entry) {
+  const clientSess = entry?.session_id != null ? String(entry.session_id).trim() : ''
+  if (clientSess && clientSess !== THIRD_PARTY_CLIENT_SESSION_ID) return clientSess
+  const outSess = entry?.outbound_session_id != null ? String(entry.outbound_session_id).trim() : ''
+  if (outSess) return outSess
+  const fallback = entry?.session_key != null ? String(entry.session_key).trim() : ''
+  if (fallback && fallback !== THIRD_PARTY_CLIENT_SESSION_ID) return fallback
+  return null
+}
+
+function queryOwnerKeyIdsSync(db, owner) {
+  const ids = []
+  if (!owner || !db?.prepare) return ids
+  try {
+    const rows = db.prepare('SELECT id FROM api_keys WHERE user_id = ? AND deleted_at IS NULL').all(owner)
+    for (const r of rows) {
+      if (r?.id != null) ids.push(String(r.id))
+    }
+  } catch {}
+  return ids
+}
+
+async function queryOwnerKeyIdsAsync(db, owner) {
+  if (!owner) return []
+  if (db?.engine === 'postgres') {
+    const pgPool = getPgPool()
+    if (pgPool && typeof pgPool.query === 'function') {
+      try {
+        const res = await pgPool.query('SELECT id FROM api_keys WHERE user_id = $1 AND deleted_at IS NULL', [owner])
+        const ids = []
+        for (const r of res?.rows || []) {
+          if (r?.id != null) ids.push(String(r.id))
+        }
+        return ids
+      } catch {}
+    }
+  }
+  return queryOwnerKeyIdsSync(db, owner)
+}
+
+/**
+ * Load active API key IDs owned by `ownerUserId`, backed by the shared L1/L2 cache
+ * (30s L2 / 15s L1) under the `entity:names:api_keys:` invalidation prefix so any
+ * structural `api_keys` write invalidates it immediately across instances.
+ */
+function loadOwnerKeyIds(db, ownerUserId, { cache = null, bypass = false } = {}) {
+  const owner = String(ownerUserId || '').trim()
+  if (!owner) return new Set()
+  const useCache = !bypass && shouldUseSharedCache(db, cache)
+  const client = useCache ? resolveCacheRuntime(cache)?.client : null
+  const cacheKey = `${OWNER_KEYS_KEY_PREFIX}${owner}`
+  if (client?.enabled) {
+    const hit = client.getL1(cacheKey)
+    if (hit?.hit) {
+      const list = Array.isArray(hit.value?.v) ? hit.value.v : Array.isArray(hit.value) ? hit.value : []
+      return new Set(list)
+    }
+  }
+  const ids = queryOwnerKeyIdsSync(db, owner)
+  if (client?.enabled) {
+    const wrapped = { v: ids }
+    client.setL1(cacheKey, wrapped, OWNER_KEYS_L1_TTL_MS, 0, true)
+    if (client.hasRedis) {
+      client
+        .set(cacheKey, wrapped, {
+          ttlMs: OWNER_KEYS_TTL_MS,
+          l1TtlMs: OWNER_KEYS_L1_TTL_MS,
+          jitter: true,
+          prefixes: OWNER_KEYS_INVALIDATION_PREFIXES,
+        })
+        .catch(() => {})
+    }
+  }
+  return new Set(ids)
+}
+
+/**
+ * Async L1 + Redis L2 cached owner API key IDs loader. Uses native async `pgPool`
+ * on cache miss in PostgreSQL mode (0 main-thread `Atomics.wait`) and auto-invalidates
+ * whenever `api_keys` is mutated (`entity.invalidateNames('api_keys')`).
+ */
+export async function loadOwnerKeyIdsAsync(db, ownerUserId, { cache = null, bypass = false } = {}) {
+  const owner = String(ownerUserId || '').trim()
+  if (!owner) return new Set()
+  const useCache = !bypass && shouldUseSharedCache(db, cache)
+  const client = useCache ? resolveCacheRuntime(cache)?.client : null
+  const cacheKey = `${OWNER_KEYS_KEY_PREFIX}${owner}`
+  if (client?.enabled && typeof client.getOrLoad === 'function') {
+    const wrapped = await client.getOrLoad(cacheKey, async () => ({ v: await queryOwnerKeyIdsAsync(db, owner) }), {
+      ttlMs: OWNER_KEYS_TTL_MS,
+      l1TtlMs: OWNER_KEYS_L1_TTL_MS,
+      jitter: true,
+      prefixes: OWNER_KEYS_INVALIDATION_PREFIXES,
+      maxL1TtlMs: OWNER_KEYS_L1_TTL_MS,
+    })
+    const list = Array.isArray(wrapped?.v) ? wrapped.v : Array.isArray(wrapped) ? wrapped : []
+    return new Set(list)
+  }
+  return new Set(await queryOwnerKeyIdsAsync(db, owner))
+}
+
+function entryBelongsToOwner(entry, ownerUserId, getOwnerKeyIds) {
+  if (!ownerUserId) return true
+  const owner = String(ownerUserId).trim()
+  if (!owner) return true
+  if (!entry || typeof entry !== 'object') return false
+  if (entry.user_id != null && String(entry.user_id) === owner) return true
+  if (entry.owner_user_id != null && String(entry.owner_user_id) === owner) return true
+  if (entry.vm_owner_user_id != null && String(entry.vm_owner_user_id) === owner) return true
+  if (entry.api_key_id != null && entry.api_key_id !== '') {
+    const keyIds = typeof getOwnerKeyIds === 'function' ? getOwnerKeyIds() : null
+    if (keyIds && keyIds.has(String(entry.api_key_id))) return true
+  }
+  return false
+}
+
+function normalizeLiveRawEntry(entry, now) {
+  const live = entry?._live && typeof entry._live === 'object' ? entry._live : null
+  const inFlight = entry?.in_flight === true
+  const startedAtMs =
+    Number(live?.started_at ?? entry?.started_at) ||
+    (entry?.created_at && Number.isFinite(Date.parse(entry.created_at)) ? Date.parse(entry.created_at) : now)
+  const createdAt =
+    entry?.created_at ||
+    entry?.ts ||
+    (inFlight ? new Date(startedAtMs).toISOString() : new Date(Number(entry?.completed_at) || now).toISOString())
+  const vmId = live?.vm_id !== undefined ? live.vm_id : (entry?.vm_id ?? null)
+  const accountId = live?.account_id !== undefined ? live.account_id : (entry?.account_id ?? null)
+  const attemptCount = live?.attempt_count !== undefined ? live.attempt_count : (entry?.attempt_count ?? null)
+  const firstTokenMs = live?.ttft_ms !== undefined ? live.ttft_ms : (entry?.first_token_ms ?? entry?.ttft_ms ?? null)
+  const pathVal = entry?.path ?? entry?.endpoint ?? null
+  const ipVal = entry?.ip_address ?? entry?.ip ?? entry?.client_ip ?? null
+  const sessionId = entry?.session_id ?? entry?.session_key ?? null
+  const outboundSessionId = entry?.outbound_session_id ?? null
+
+  const base = {
+    ...entry,
+    id: entry?.id || `live_${entry?.request_id || ''}`,
+    request_id: entry?.request_id != null ? String(entry.request_id) : null,
+    created_at: createdAt,
+    path: pathVal,
+    ip_address: ipVal,
+    vm_id: vmId,
+    account_id: accountId,
+    final_account_id: entry?.final_account_id ?? accountId,
+    attempt_count: attemptCount,
+    first_token_ms: firstTokenMs,
+    session_id: sessionId,
+    outbound_session_id: outboundSessionId,
+    duration_ms: inFlight ? Math.max(0, now - startedAtMs) : (entry?.duration_ms ?? null),
+    status: inFlight ? null : (entry?.status ?? null),
+  }
+  return inFlight ? { ...base, error_class: null, error_owner: null, error_label: null } : enrichLogRow(base)
+}
+
+/**
+ * Apply tenant isolation and active query filters to a Redis/local live or recent entry.
+ * Returns the normalized (and enriched) row on match so callers can reuse it without
+ * running `normalizeLiveRawEntry` / `enrichLogRow` twice, or `null` when filtered out.
+ */
+function matchAndNormalizeLiveEntry(rawEntry, filters, defaultMuted, { now = Date.now(), getOwnerKeyIds = null } = {}) {
+  if (!rawEntry || typeof rawEntry !== 'object' || !rawEntry.request_id) return null
+  if (!entryBelongsToOwner(rawEntry, filters.owner_user_id, getOwnerKeyIds)) return null
+
+  const inFlight = rawEntry.in_flight === true
+  const row = normalizeLiveRawEntry(rawEntry, now)
+
+  if (filters.user_id && String(row.user_id || '') !== String(filters.user_id)) return null
+  const keyFilter = filters.key_id ?? filters.api_key_id
+  if (keyFilter && String(row.api_key_id || '') !== String(keyFilter)) return null
+  if (filters.vm_id && String(row.vm_id || '') !== String(filters.vm_id)) return null
+  if (filters.account_id) {
+    const targetAcc = String(filters.account_id)
+    if (String(row.account_id || '') !== targetAcc && String(row.final_account_id || '') !== targetAcc) return null
+  }
+  const sessionFilter = filters.session_id ?? filters.session_key
+  if (sessionFilter) {
+    const targetSess = String(sessionFilter)
+    if (
+      String(row.outbound_session_id || '') !== targetSess &&
+      String(row.session_id || '') !== targetSess &&
+      String(rawEntry.session_key || '') !== targetSess
+    ) {
+      return null
+    }
+  }
+  if (filters.endpoint && String(row.path || '') !== String(filters.endpoint)) return null
+  if (filters.protocol && String(row.protocol || '') !== String(filters.protocol)) return null
+  if (filters.via && String(row.via || '') !== String(filters.via)) return null
+  if (filters.final_state) {
+    if (inFlight || String(row.final_state || '') !== String(filters.final_state)) return null
+  }
+  if (filters.request_id && String(row.request_id || '') !== String(filters.request_id)) return null
+  if (filters.model) {
+    const targetModel = String(filters.model)
+    if (String(row.model || '') !== targetModel && String(row.requested_model || '') !== targetModel) return null
+  }
+
+  const statusCode = clampInt(filters.status_code ?? filters.statusCode, 0, 999, null)
+  if (statusCode != null) {
+    if (inFlight || row.status == null || Number(row.status) !== statusCode) return null
+  } else if (filters.status != null && filters.status !== '') {
+    const rawStatus = String(filters.status).trim().toLowerCase()
+    if (rawStatus === 'in_flight' || rawStatus === 'inflight') {
+      if (!inFlight) return null
+    } else if (rawStatus === 'ok' || rawStatus === 'success') {
+      if (inFlight || row.status == null || Number(row.status) < 200 || Number(row.status) >= 400 || isErrorRow(row)) {
+        return null
+      }
+    } else if (rawStatus === 'error') {
+      if (inFlight || !isErrorRow(row)) return null
+    } else if (/^\d+$/.test(rawStatus)) {
+      if (inFlight || row.status == null || Number(row.status) !== Number(rawStatus)) return null
+    }
+  } else if (filters.exclude_status_200) {
+    if (inFlight) return null
+    if (row.status != null && Number(row.status) >= 200 && Number(row.status) < 300) return null
+  }
+
+  if (filters.upstream_risk_errors) {
+    if (inFlight || !UPSTREAM_RISK_STATUSES.has(Number(row.upstream_status))) return null
+  } else if (filters.upstream_400) {
+    if (inFlight || Number(row.upstream_status) !== 400) return null
+  }
+
+  if (filters.model_mismatch) {
+    if (inFlight || effectiveModelMismatch(row) !== 1) return null
+  }
+
+  const minAttempts = clampInt(filters.min_attempt_count, 0, 1000, null)
+  if (minAttempts != null) {
+    if ((Number(row.attempt_count) || 0) < minAttempts) return null
+  }
+
+  const rawMinLatency = filters.min_latency ?? filters.minLatency ?? filters.min_duration_ms
+  if (rawMinLatency != null && rawMinLatency !== '') {
+    const minLatency = Number(rawMinLatency)
+    if (Number.isFinite(minLatency) && minLatency > 0) {
+      if (inFlight || row.duration_ms == null || Number(row.duration_ms) < minLatency) return null
+    }
+  }
+
+  if (filters.debug_only && row.log_mode !== 'debug') return null
+  if (filters.errors_only && (inFlight || !isErrorRow(row))) return null
+  if (filters.failed_only) {
+    if (inFlight) return null
+    const non2xx = row.status == null || Number(row.status) < 200 || Number(row.status) >= 300
+    const badFinal = row.final_state != null && row.final_state !== '' && row.final_state !== 'verified'
+    if (!non2xx && !badFinal && !isErrorRow(row)) return null
+  }
+
+  const start = isoOrNull(filters.start_time)
+  const end = isoOrNull(filters.end_time)
+  if (start || end) {
+    const entryMs = Date.parse(row.created_at)
+    if (!Number.isFinite(entryMs)) return null
+    if (start && entryMs < Date.parse(start)) return null
+    if (end && entryMs >= Date.parse(end)) return null
+  }
+
+  if (filters.q) {
+    const needle = String(filters.q).slice(0, 100).toLowerCase()
+    const hay = [row.path, row.error_code, row.error_message, row.request_id, row.upstream_type]
+      .filter((v) => v != null && v !== '')
+      .map((v) => String(v).toLowerCase())
+    if (!hay.some((s) => s.includes(needle))) return null
+  }
+
+  const errorClass = filters.error_class ? String(filters.error_class) : null
+  if (errorClass) {
+    if (inFlight || row.error_class !== errorClass) return null
+  } else {
+    const muted = mutedClasses(filters, defaultMuted)
+    if (muted.length && !inFlight && row.error_class && muted.includes(row.error_class)) return null
+  }
+
+  return row
+}
+
+function liveEntryToUsageLogRow(rawEntry, names, now = Date.now(), normalizedRow = null) {
+  const inFlight = rawEntry.in_flight === true
+  const row = normalizedRow || normalizeLiveRawEntry(rawEntry, now)
+  const viewRow = toUsageLogRow(row, names, [])
+  if (inFlight) {
+    const live = rawEntry._live && typeof rawEntry._live === 'object' ? rawEntry._live : {}
+    const startedAtMs =
+      Number(live.started_at ?? rawEntry.started_at) ||
+      (Number.isFinite(Date.parse(viewRow.createdAt)) ? Date.parse(viewRow.createdAt) : now)
+    const liveVmId = live.vm_id ?? viewRow.vmId ?? null
+    const liveAccountId = live.account_id ?? viewRow.accountId ?? null
+    const liveSlotView = resolveLogSlotView(liveVmId, liveAccountId, names)
+    const resolvedSlotOrAccount =
+      liveSlotView.vmCode ||
+      (liveVmId ? (names.vms.get(liveVmId) ?? null) : null) ||
+      liveSlotView.vmEmail ||
+      (liveAccountId ? (names.accounts.get(liveAccountId) ?? null) : null) ||
+      null
+    const rawActiveProvider = live.active_provider != null ? String(live.active_provider).trim() : ''
+    const isGenericProvider =
+      rawActiveProvider !== '' &&
+      (GENERIC_LIVE_PROVIDERS.has(rawActiveProvider.toLowerCase()) || isGeminiRawId(rawActiveProvider))
+    const activeProvider =
+      (rawActiveProvider && !isGenericProvider ? rawActiveProvider : null) ||
+      resolvedSlotOrAccount ||
+      rawActiveProvider ||
+      null
+    const attemptCount = num(live.attempt_count ?? viewRow.attemptCount ?? 0)
+    const ttftMs = nullableNum(live.ttft_ms ?? viewRow.ttftMs)
+    viewRow.statusCode = null
+    viewRow.durationMs = Math.max(0, now - startedAtMs)
+    viewRow.attemptCount = attemptCount
+    viewRow.ttftMs = ttftMs
+    viewRow.vmId = liveVmId
+    viewRow.vmName = liveSlotView.vmName
+    viewRow.vmCode = liveSlotView.vmCode
+    viewRow.vmEmail = liveSlotView.vmEmail
+    viewRow.vmDisplayName = liveSlotView.vmDisplayName
+    viewRow.accountId = liveAccountId
+    viewRow.providerName = liveSlotView.providerName
+    viewRow.in_flight = true
+    viewRow.inFlight = true
+    viewRow._live = {
+      phase: String(live.phase || rawEntry.phase || 'routing'),
+      attempt_count: attemptCount,
+      started_at: startedAtMs,
+      ttft_ms: ttftMs,
+      vm_id: liveVmId,
+      account_id: liveAccountId,
+      active_provider: activeProvider,
+    }
+    return viewRow
+  }
+  viewRow.in_flight = false
+  viewRow.inFlight = false
+  return viewRow
+}
+
+function mapRawActiveSessionRow(r, names) {
+  const slotView = resolveLogSlotView(r.vm_id, r.account, names)
+  return {
+    sessionId: r.sid,
+    oneOff: r.one_off === 1,
+    clientSessionId: r.client_session_id ?? null,
+    userName: r.user_id ? (names.users.get(r.user_id) ?? null) : null,
+    keyName: r.api_key_id ? (names.keys.get(r.api_key_id) ?? null) : null,
+    providerName: slotView.providerName,
+    vmId: r.vm_id ?? null,
+    vmName: slotView.vmName,
+    vmCode: slotView.vmCode,
+    vmEmail: slotView.vmEmail,
+    vmDisplayName: slotView.vmDisplayName,
+    model: r.model ?? null,
+    firstAt: r.first_at,
+    lastAt: r.last_at,
+    requests: num(r.requests),
+    lastStatus: nullableNum(r.status),
+    lastDurationMs: nullableNum(r.duration_ms),
+    totalTokens: num(r.tokens),
+    totalCost: num(r.cost),
+  }
+}
+
 export class UsageLogsView {
   /**
    * @param {import('node:sqlite').DatabaseSync} db
-   * @param {{ mutedErrorClasses?: string[] }} [opts] settings default mute list
+   * @param {{ mutedErrorClasses?: string[], cache?: any }} [opts] settings default mute list
    */
-  constructor(db = getDb(), { mutedErrorClasses = DEFAULT_MUTED_ERROR_CLASSES } = {}) {
+  constructor(db = getDb(), { mutedErrorClasses = DEFAULT_MUTED_ERROR_CLASSES, cache = null } = {}) {
     this.db = db
     this.mutedErrorClasses = Array.isArray(mutedErrorClasses) ? mutedErrorClasses.slice() : []
+    this._cache = cache
   }
 
   /**
@@ -412,7 +1224,7 @@ export class UsageLogsView {
    */
   listBatch(filters = {}) {
     const limit = clampInt(filters.limit, 1, LIST_LIMIT_MAX, LIST_LIMIT_DEFAULT)
-    const { where, params, keep } = buildFilter(filters, this.mutedErrorClasses)
+    const { where, params, orSplit, keep } = buildFilter(filters, this.mutedErrorClasses, { splitOr: true })
     let cursor =
       filters.cursor_created_at && filters.cursor_id
         ? { createdAt: String(filters.cursor_created_at), id: String(filters.cursor_id) }
@@ -429,9 +1241,27 @@ export class UsageLogsView {
         w.push('(created_at < ? OR (created_at = ? AND id < ?))')
         p.push(cursor.createdAt, cursor.createdAt, cursor.id)
       }
-      const rows = this.db
-        .prepare(`SELECT * FROM usage_logs ${whereSql(w)} ORDER BY created_at DESC, id DESC LIMIT ?`)
-        .all(...p, want)
+      let rows
+      if (orSplit) {
+        // Two mutually exclusive top-N branches avoid PG single-OR selectivity blowups
+        // and dormant-entity full scans without adding high-write-amplification indexes.
+        const wA = [...w, `${orSplit.colA} = ?`]
+        const pA = [...p, orSplit.value, want]
+        const wB = [...w, `${orSplit.colB} = ?`, `(${orSplit.colA} IS NULL OR ${orSplit.colA} <> ?)`]
+        const pB = [...p, orSplit.value, orSplit.value, want]
+        rows = this.db
+          .prepare(
+            `SELECT * FROM (SELECT * FROM usage_logs ${whereSql(wA)} ORDER BY created_at DESC, id DESC LIMIT ?) AS u1 ` +
+              `UNION ALL ` +
+              `SELECT * FROM (SELECT * FROM usage_logs ${whereSql(wB)} ORDER BY created_at DESC, id DESC LIMIT ?) AS u2 ` +
+              `ORDER BY created_at DESC, id DESC LIMIT ?`,
+          )
+          .all(...pA, ...pB, want)
+      } else {
+        rows = this.db
+          .prepare(`SELECT * FROM usage_logs ${whereSql(w)} ORDER BY created_at DESC, id DESC LIMIT ?`)
+          .all(...p, want)
+      }
       for (const raw of rows) {
         scanned++
         lastScanned = raw
@@ -447,6 +1277,32 @@ export class UsageLogsView {
       }
       if (scanned >= SCAN_CAP) break
       cursor = { createdAt: lastScanned.created_at, id: lastScanned.id }
+    }
+
+    let evidenceAttempts = []
+    if (matches.length === 0 && !cursor && filters.request_id) {
+      const reqId = String(filters.request_id).trim()
+      if (reqId) {
+        const evidence = getRefusalEvidence(this.db, reqId)
+        if (evidence?.summary) {
+          const ownerOk =
+            !filters.owner_user_id || evidenceSummaryBelongsToOwner(this.db, evidence.summary, filters.owner_user_id)
+          if (ownerOk) {
+            const matched = matchAndNormalizeLiveEntry(
+              evidence.summary,
+              { ...filters, owner_user_id: null },
+              this.mutedErrorClasses,
+            )
+            if (matched) {
+              const row = enrichLogRow(evidence.summary)
+              if (!keep || keep(row)) {
+                matches.push(row)
+                evidenceAttempts = evidence.attempts || []
+              }
+            }
+          }
+        }
+      }
     }
 
     let page
@@ -465,30 +1321,273 @@ export class UsageLogsView {
       next = lastScanned
       hasMore = true
     }
+    const nextCursor = next ? { createdAt: next.created_at, id: next.id } : null
+    if (filters._rawRows === true) {
+      const requestIds = uniq(page.map((r) => r.request_id))
+      let attempts = requestIds.length
+        ? this.db
+            .prepare(
+              `SELECT * FROM request_attempts WHERE request_id IN (${placeholders(requestIds)}) ORDER BY request_id, attempt_no`,
+            )
+            .all(...requestIds)
+        : []
+      if (attempts.length === 0 && evidenceAttempts.length > 0) {
+        attempts = evidenceAttempts
+      }
+      return {
+        _rawRows: true,
+        rows: page,
+        attempts,
+        nextCursor,
+        hasMore,
+      }
+    }
     return {
-      logs: this._hydrate(page),
-      nextCursor: next ? { createdAt: next.created_at, id: next.id } : null,
+      logs: this._hydrate(page, evidenceAttempts),
+      nextCursor,
       hasMore,
     }
   }
 
-  /** Names + provider chains for a whole page: one attempts query, one lookup per entity kind. */
-  _hydrate(rows) {
-    if (!rows.length) return []
-    const requestIds = uniq(rows.map((r) => r.request_id))
-    const attempts = requestIds.length
-      ? this.db
-          .prepare(
-            `SELECT * FROM request_attempts WHERE request_id IN (${placeholders(requestIds)}) ORDER BY request_id, attempt_no`,
-          )
-          .all(...requestIds)
-      : []
-    const names = lookupNames(this.db, {
-      userIds: rows.map((r) => r.user_id),
-      keyIds: rows.map((r) => r.api_key_id),
-      vmIds: [...rows.map((r) => r.vm_id), ...attempts.map((a) => a.vm_id)],
-      accountIds: [...rows.map((r) => r.final_account_id || r.account_id), ...attempts.map((a) => a.account_id)],
+  /**
+   * Async list endpoint powering `GET /api/panel/usage-logs`:
+   * - Page 1 (no cursor): merges Redis/local `LiveLogCache` in-flight + 15s recent
+   *   bridge entries with PG/DB page 1 (PG wins on `request_id` dedup), applying
+   *   strict tenant isolation and active filter predicates.
+   * - Page 2+ (with cursor): pure DB keyset pagination with zero cross-source drift.
+   * - Resolves display names via `EntityCache.getEntityNames` (L1 + Redis L2, 60s TTL),
+   *   collapsing 5s polling from 6+ PG queries down to 1–2.
+   */
+  async listBatchAsync(filters = {}, { baseLoader = null, cache = this._cache, now = Date.now() } = {}) {
+    const limit = clampInt(filters.limit, 1, LIST_LIMIT_MAX, LIST_LIMIT_DEFAULT)
+    const hasCursor = Boolean(filters.cursor_created_at && filters.cursor_id)
+    const ownerUserId = filters.owner_user_id ? String(filters.owner_user_id).trim() : null
+    const runtime = resolveCacheRuntime(cache)
+    const liveLogs = runtime?.liveLogs
+
+    const loadBase = async () => {
+      const rawFilters = { ...filters, _rawRows: true }
+      if (typeof baseLoader === 'function') return baseLoader(rawFilters)
+      return this.listBatch(rawFilters)
+    }
+
+    const loadLive = async () => {
+      if (hasCursor || !liveLogs || typeof liveLogs.listLiveAndRecent !== 'function') return []
+      try {
+        // Fetch unscoped live/recent rows and apply authoritative 4-way tenant isolation
+        // (`user_id` / `owner_user_id` / `vm_owner_user_id` / `ownerKeyIds`) below so
+        // tenant VM-owner and key-owner entries are never dropped by Redis pre-filtering.
+        const fetchLimit = ownerUserId
+          ? Math.min(500, Math.max(limit * 4, 200))
+          : Math.min(500, Math.max(limit * 2, 50))
+        const entries = await liveLogs.listLiveAndRecent({
+          limit: fetchLimit,
+          ownerUserId: null,
+          includeRecent: true,
+          now,
+        })
+        return Array.isArray(entries) ? entries : []
+      } catch {
+        return []
+      }
+    }
+
+    const [baseRes, rawLiveEntries, preloadedOwnerKeys] = await Promise.all([
+      loadBase(),
+      loadLive(),
+      ownerUserId && !hasCursor ? loadOwnerKeyIdsAsync(this.db, ownerUserId, { cache }) : Promise.resolve(null),
+    ])
+
+    let ownerKeyIdsLoaded = preloadedOwnerKeys != null
+    let ownerKeyIds = preloadedOwnerKeys
+    const getOwnerKeyIds = () => {
+      if (!ownerKeyIdsLoaded) {
+        ownerKeyIdsLoaded = true
+        ownerKeyIds = loadOwnerKeyIds(this.db, ownerUserId, { cache })
+      }
+      return ownerKeyIds
+    }
+
+    // Deduplicate against persisted PG page request_ids BEFORE filtering/normalizing live
+    // entries, and keep each normalized row so `_mergeFirstPageWithLive` never enriches twice.
+    const pgRequestIds = new Set()
+    if (baseRes && baseRes._rawRows === true) {
+      for (const r of Array.isArray(baseRes.rows) ? baseRes.rows : []) {
+        const reqId = String(r?.request_id || '')
+        if (reqId) pgRequestIds.add(reqId)
+      }
+    } else {
+      for (const r of Array.isArray(baseRes?.logs) ? baseRes.logs : []) {
+        const reqId = String(r?.requestId || r?.request_id || '')
+        if (reqId) pgRequestIds.add(reqId)
+      }
+    }
+
+    const filteredLive = []
+    if (!hasCursor) {
+      const seenLive = new Set()
+      for (const entry of rawLiveEntries) {
+        const reqId = String(entry?.request_id || '')
+        if (!reqId || pgRequestIds.has(reqId) || seenLive.has(reqId)) continue
+        const normalizedRow = matchAndNormalizeLiveEntry(entry, filters, this.mutedErrorClasses, {
+          now,
+          getOwnerKeyIds,
+        })
+        if (!normalizedRow) continue
+        seenLive.add(reqId)
+        filteredLive.push({ entry, row: normalizedRow })
+      }
+    }
+
+    // Hydrate DB rows + deduplicated filtered live/recent entries using ONE batched EntityCache lookup.
+    let pgLogs
+    if (baseRes && baseRes._rawRows === true) {
+      const rows = Array.isArray(baseRes.rows) ? baseRes.rows : []
+      const attempts = Array.isArray(baseRes.attempts) ? baseRes.attempts : []
+      const [names, continuations] = await Promise.all([
+        lookupNamesAsync(
+          this.db,
+          {
+            userIds: [...rows.map((r) => r.user_id), ...filteredLive.map((item) => item.entry.user_id)],
+            keyIds: [...rows.map((r) => r.api_key_id), ...filteredLive.map((item) => item.entry.api_key_id)],
+            vmIds: [
+              ...rows.map((r) => r.vm_id),
+              ...attempts.map((a) => a.vm_id),
+              ...filteredLive.map((item) => item.entry._live?.vm_id ?? item.entry.vm_id),
+            ],
+            accountIds: [
+              ...rows.map((r) => r.final_account_id || r.account_id),
+              ...attempts.map((a) => a.account_id),
+              ...filteredLive.map(
+                (item) => item.entry._live?.account_id ?? item.entry.final_account_id ?? item.entry.account_id,
+              ),
+            ],
+          },
+          { cache },
+        ),
+        loadToolContinuationsAsync(this.db, rows),
+      ])
+      pgLogs = this._hydrateWithNames(rows, attempts, names, continuations).map((row) => ({
+        ...row,
+        in_flight: false,
+        inFlight: false,
+      }))
+      if (!filteredLive.length) {
+        return {
+          logs: pgLogs,
+          nextCursor: baseRes.nextCursor ?? null,
+          hasMore: Boolean(baseRes.hasMore),
+        }
+      }
+      return this._mergeFirstPageWithLive({
+        pgLogs,
+        filteredLive,
+        names,
+        limit,
+        baseRes,
+        now,
+      })
+    }
+
+    // Fallback path when a custom baseLoader returned already-hydrated `{ logs, nextCursor, hasMore }`.
+    pgLogs = (Array.isArray(baseRes?.logs) ? baseRes.logs : []).map((row) => ({
+      ...row,
+      in_flight: row.in_flight === true,
+      inFlight: row.in_flight === true || row.inFlight === true,
+    }))
+    if (!filteredLive.length) {
+      return {
+        logs: pgLogs,
+        nextCursor: baseRes?.nextCursor ?? null,
+        hasMore: Boolean(baseRes?.hasMore),
+      }
+    }
+    const liveNames = await lookupNamesAsync(
+      this.db,
+      {
+        userIds: filteredLive.map((item) => item.entry.user_id),
+        keyIds: filteredLive.map((item) => item.entry.api_key_id),
+        vmIds: filteredLive.map((item) => item.entry._live?.vm_id ?? item.entry.vm_id),
+        accountIds: filteredLive.map(
+          (item) => item.entry._live?.account_id ?? item.entry.final_account_id ?? item.entry.account_id,
+        ),
+      },
+      { cache },
+    )
+    return this._mergeFirstPageWithLive({
+      pgLogs,
+      filteredLive,
+      names: liveNames,
+      limit,
+      baseRes,
+      now,
     })
+  }
+
+  _mergeFirstPageWithLive({ pgLogs, filteredLive, names, limit, baseRes, now }) {
+    // PG persisted rows ALWAYS win over Redis recent/in_flight rows for the same request_id.
+    const pgRequestIds = new Set(pgLogs.map((r) => r.requestId).filter(Boolean))
+    const liveRows = []
+    const seenLive = new Set()
+    for (const item of filteredLive) {
+      const entry = item?.entry ?? item
+      const normalizedRow = item?.row ?? null
+      const reqId = String(entry?.request_id || '')
+      if (!reqId || pgRequestIds.has(reqId) || seenLive.has(reqId)) continue
+      seenLive.add(reqId)
+      liveRows.push(liveEntryToUsageLogRow(entry, names, now, normalizedRow))
+    }
+
+    if (!liveRows.length) {
+      return {
+        logs: pgLogs,
+        nextCursor: baseRes?.nextCursor ?? null,
+        hasMore: Boolean(baseRes?.hasMore),
+      }
+    }
+
+    const tagged = [...liveRows.map((row) => ({ row, fromDb: false })), ...pgLogs.map((row) => ({ row, fromDb: true }))]
+    tagged.sort((a, b) => {
+      const ta = Date.parse(a.row.createdAt || '') || 0
+      const tb = Date.parse(b.row.createdAt || '') || 0
+      if (tb !== ta) return tb - ta
+      const fa = a.row.in_flight ? 1 : 0
+      const fb = b.row.in_flight ? 1 : 0
+      if (fb !== fa) return fb - fa
+      return String(b.row.id || '').localeCompare(String(a.row.id || ''))
+    })
+
+    const sliced = tagged.slice(0, limit)
+    const keptDb = sliced.filter((item) => item.fromDb)
+    const droppedDbCount = pgLogs.length - keptDb.length
+
+    let nextCursor = baseRes?.nextCursor ?? null
+    let hasMore = Boolean(baseRes?.hasMore)
+    if (droppedDbCount > 0) {
+      hasMore = true
+      if (keptDb.length > 0) {
+        const lastDb = keptDb[keptDb.length - 1].row
+        nextCursor = { createdAt: lastDb.createdAt, id: lastDb.id }
+      } else if (pgLogs.length > 0) {
+        // All page-1 slots were filled by live Redis rows; point cursor just above the first PG row
+        // with a non-empty `id` so `usageLogFilters` preserves `cursor_id` and page 2 advances cleanly.
+        const firstDbMs = Date.parse(pgLogs[0].createdAt)
+        const fallbackId = String(pgLogs[0].id || 'z')
+        nextCursor = Number.isFinite(firstDbMs)
+          ? { createdAt: new Date(firstDbMs + 1).toISOString(), id: fallbackId }
+          : { createdAt: pgLogs[0].createdAt, id: `${fallbackId}\uffff` }
+      }
+    }
+
+    return {
+      logs: sliced.map((item) => item.row),
+      nextCursor,
+      hasMore,
+    }
+  }
+
+  _hydrateWithNames(rows, attempts, names, continuations = null) {
+    if (!rows.length) return []
     const chains = new Map()
     for (const a of attempts) {
       const list = chains.get(a.request_id) || []
@@ -498,8 +1597,37 @@ export class UsageLogsView {
     return rows.map((row) => {
       const own = (row.request_id && chains.get(row.request_id)) || []
       const chain = own.filter((a) => attemptWithinRow(a, row)).map((a) => toProviderChainItem(a, names))
-      return toUsageLogRow(row, names, chain)
+      const mergedTools = (row.request_id && continuations?.get(String(row.request_id))) || []
+      return toUsageLogRow(row, names, chain, mergedTools)
     })
+  }
+
+  /** Names + provider chains for a whole page: one attempts query, one lookup per entity kind. */
+  _hydrate(rows, fallbackAttempts = []) {
+    if (!rows.length) return []
+    const requestIds = uniq(rows.map((r) => r.request_id))
+    let attempts = requestIds.length
+      ? this.db
+          .prepare(
+            `SELECT * FROM request_attempts WHERE request_id IN (${placeholders(requestIds)}) ORDER BY request_id, attempt_no`,
+          )
+          .all(...requestIds)
+      : []
+    if (attempts.length === 0 && fallbackAttempts.length > 0) {
+      attempts = fallbackAttempts
+    }
+    const names = lookupNames(
+      this.db,
+      {
+        userIds: rows.map((r) => r.user_id),
+        keyIds: rows.map((r) => r.api_key_id),
+        vmIds: [...rows.map((r) => r.vm_id), ...attempts.map((a) => a.vm_id)],
+        accountIds: [...rows.map((r) => r.final_account_id || r.account_id), ...attempts.map((a) => a.account_id)],
+      },
+      { cache: this._cache },
+    )
+    const continuations = loadToolContinuations(this.db, rows)
+    return this._hydrateWithNames(rows, attempts, names, continuations)
   }
 
   /**
@@ -601,11 +1729,12 @@ export class UsageLogsView {
     const select = `SELECT * FROM usage_logs ${cond} ORDER BY created_at DESC, id DESC LIMIT ?`
     if (!keep || sqlOnlySummary) {
       const total = this.db.prepare(`SELECT COUNT(*) AS c FROM usage_logs ${cond}`).get(...params).c
+      const rawItems = this.db
+        .prepare(select)
+        .all(...params, limit)
+        .map(exportRow)
       return {
-        items: this.db
-          .prepare(select)
-          .all(...params, limit)
-          .map(exportRow),
+        items: enrichExportRows(this.db, rawItems, { cache: this._cache }),
         total,
         capped: false,
       }
@@ -613,14 +1742,14 @@ export class UsageLogsView {
     const scanned = this.db.prepare(select).all(...params, EXPORT_SCAN_CAP)
     const matched = scanned.map(exportRow).filter(keep)
     return {
-      items: matched.slice(0, limit),
+      items: enrichExportRows(this.db, matched.slice(0, limit), { cache: this._cache }),
       total: matched.length,
       capped: scanned.length >= EXPORT_SCAN_CAP,
     }
   }
 
   /** Lazy dropdown values. Entity lists come from their tables; free-form columns from recent rows. */
-  filterOptions({ owner_user_id = null } = {}) {
+  filterOptions({ owner_user_id = null, _rawRows = false } = {}) {
     const own = ownerPred(owner_user_id)
     const recentWhere = own.sql ? `WHERE ${own.sql}` : ''
     const recent = `(SELECT * FROM usage_logs ${recentWhere} ORDER BY created_at DESC LIMIT ${RECENT_SCAN}) _recent`
@@ -642,33 +1771,52 @@ export class UsageLogsView {
       keys = this.db
         .prepare('SELECT id, name, user_id FROM api_keys WHERE user_id = ? AND deleted_at IS NULL ORDER BY name')
         .all(String(owner_user_id))
+      let ownedGeminiIds = []
+      try {
+        ownedGeminiIds = this.db
+          .prepare('SELECT env_id FROM gemini_environment_owners WHERE owner_user_id = ?')
+          .all(String(owner_user_id))
+          .map((r) => (r?.env_id ? `gemini:${r.env_id}` : null))
+          .filter(Boolean)
+      } catch {}
       // Pool slots that served this tenant appear in its rows even when not owned.
       vmIds = uniq([
         ...this.db
           .prepare('SELECT id FROM vms WHERE owner_user_id = ?')
           .all(String(owner_user_id))
           .map((r) => r.id),
+        ...ownedGeminiIds,
         ...distinct('vm_id'),
       ])
       accountIds = uniq([...distinct('final_account_id'), ...distinct('account_id')])
     } else {
       users = this.db.prepare('SELECT id, username, email FROM users WHERE deleted_at IS NULL ORDER BY username').all()
       keys = this.db.prepare('SELECT id, name, user_id FROM api_keys WHERE deleted_at IS NULL ORDER BY name').all()
-      vmIds = this.db
+      let activeSlotIds = []
+      const inactiveSlotIds = new Set()
+      try {
+        for (const r of this.db
+          .prepare('SELECT slot_id, active FROM slot_identities ORDER BY provider ASC, slot_seq ASC')
+          .all()) {
+          if (!r?.slot_id) continue
+          if (Number(r.active) === 1 || r.active === true) activeSlotIds.push(r.slot_id)
+          else inactiveSlotIds.add(String(r.slot_id))
+        }
+      } catch {}
+      const tableVmIds = this.db
         .prepare('SELECT id FROM vms ORDER BY id')
         .all()
         .map((r) => r.id)
+      const recentGeminiVmIds = distinct('vm_id').filter((id) => isGeminiRawId(id) && !inactiveSlotIds.has(String(id)))
+      vmIds = uniq([...activeSlotIds, ...tableVmIds, ...recentGeminiVmIds])
       accountIds = this.db
         .prepare('SELECT id FROM accounts WHERE deleted_at IS NULL ORDER BY id')
         .all()
         .map((r) => r.id)
     }
-    const names = lookupNames(this.db, { vmIds, accountIds })
-    return {
+    const base = {
       users: users.map((u) => ({ id: String(u.id), name: u.username || u.email || String(u.id) })),
       keys: keys.map((k) => ({ id: String(k.id), name: k.name || String(k.id), userId: k.user_id ?? null })),
-      vms: named(vmIds, names.vms),
-      accounts: named(accountIds, names.accounts),
       models: uniq([...distinct('model'), ...distinct('requested_model')]).sort(),
       protocols: distinct('protocol').sort(),
       endpoints: distinct('path').sort(),
@@ -676,6 +1824,62 @@ export class UsageLogsView {
         .map(Number)
         .sort((a, b) => a - b),
     }
+    if (_rawRows === true) {
+      return { _rawRows: true, ...base, vmIds, accountIds }
+    }
+    const names = lookupNames(this.db, { vmIds, accountIds }, { cache: this._cache })
+    return {
+      ...base,
+      vms: buildVmFilterOptions(vmIds, names),
+      accounts: named(accountIds, names.accounts),
+    }
+  }
+
+  /**
+   * Cached dropdown options (60s fresh / 180s hard SWR TTL, scoped by owner).
+   * Eliminates 6×5000-row subqueries + 4 table scans on every page open.
+   */
+  async filterOptionsAsync(
+    { owner_user_id = null, bypass = false } = {},
+    { baseLoader = null, cache = this._cache } = {},
+  ) {
+    const ownerId = owner_user_id ? String(owner_user_id).trim() : null
+    const useCache = !bypass && shouldUseSharedCache(this.db, cache)
+    const dashboard = useCache ? resolveCacheRuntime(cache)?.dashboard : null
+
+    const load = async () => {
+      const opts = { owner_user_id: ownerId, _rawRows: true }
+      const raw = typeof baseLoader === 'function' ? await baseLoader(opts) : this.filterOptions(opts)
+      if (raw && raw._rawRows === true) {
+        const names = await lookupNamesAsync(
+          this.db,
+          { vmIds: raw.vmIds || [], accountIds: raw.accountIds || [] },
+          { cache },
+        )
+        const named = (ids, map) =>
+          (ids || []).map((id) => ({ id: String(id), name: map.get(String(id)) ?? String(id) }))
+        return {
+          users: raw.users,
+          keys: raw.keys,
+          vms: buildVmFilterOptions(raw.vmIds, names),
+          accounts: named(raw.accountIds, names.accounts),
+          models: raw.models,
+          protocols: raw.protocols,
+          endpoints: raw.endpoints,
+          statusCodes: raw.statusCodes,
+        }
+      }
+      return raw
+    }
+
+    if (dashboard && typeof dashboard.getOrSetSWR === 'function') {
+      return dashboard.getOrSetSWR('filter-options', { owner: ownerId || '__all__' }, load, {
+        freshTtlMs: FILTER_OPTIONS_FRESH_TTL_MS,
+        ttlMs: FILTER_OPTIONS_HARD_TTL_MS,
+        bypass,
+      })
+    }
+    return load()
   }
 
   /** Outbound session ids starting with `q`, most recently used first (index range scan). */
@@ -707,93 +1911,393 @@ export class UsageLogsView {
       .map((r) => r.sid)
   }
 
+  _buildActiveSessionsSql({ sinceIso, ownerId, ownerKeyIds, pg = false }) {
+    const cols =
+      'id, session_id, outbound_session_id, created_at, has_tools, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, total_cost, user_id, api_key_id, vm_id, model, status, duration_ms, final_account_id, account_id'
+    let scopedSql
+    const params = []
+    let limitPlaceholder
+    if (ownerId) {
+      if (pg) {
+        // 3-way index-friendly UNION (each branch pushes `created_at >= $1` into its composite index:
+        // idx_usage_logs_user_created, idx_usage_logs_vm_owner, idx_reqlog_key) — eliminates OR + subquery seq_scan.
+        params.push(sinceIso, ownerId)
+        const branches = [
+          `SELECT ${cols} FROM usage_logs WHERE user_id = $2 AND created_at >= $1 AND outbound_session_id IS NOT NULL`,
+          `SELECT ${cols} FROM usage_logs WHERE vm_owner_user_id = $2 AND created_at >= $1 AND outbound_session_id IS NOT NULL`,
+        ]
+        if (ownerKeyIds.length > 0) {
+          params.push(ownerKeyIds)
+          branches.push(
+            `SELECT ${cols} FROM usage_logs WHERE api_key_id = ANY($3::text[]) AND created_at >= $1 AND outbound_session_id IS NOT NULL`,
+          )
+          limitPlaceholder = '$4'
+        } else {
+          limitPlaceholder = '$3'
+        }
+        scopedSql = branches.join('\n          UNION\n          ')
+      } else {
+        const branches = [
+          `SELECT ${cols} FROM usage_logs WHERE user_id = ? AND created_at >= ? AND outbound_session_id IS NOT NULL`,
+          `SELECT ${cols} FROM usage_logs WHERE vm_owner_user_id = ? AND created_at >= ? AND outbound_session_id IS NOT NULL`,
+        ]
+        params.push(ownerId, sinceIso, ownerId, sinceIso)
+        if (ownerKeyIds.length > 0) {
+          branches.push(
+            `SELECT ${cols} FROM usage_logs WHERE api_key_id IN (${placeholders(ownerKeyIds)}) AND created_at >= ? AND outbound_session_id IS NOT NULL`,
+          )
+          params.push(...ownerKeyIds, sinceIso)
+        }
+        scopedSql = branches.join('\n          UNION\n          ')
+        limitPlaceholder = '?'
+      }
+    } else if (pg) {
+      params.push(sinceIso)
+      scopedSql = `SELECT ${cols} FROM usage_logs WHERE created_at >= $1 AND outbound_session_id IS NOT NULL`
+      limitPlaceholder = '$2'
+    } else {
+      params.push(sinceIso)
+      scopedSql = `SELECT ${cols} FROM usage_logs WHERE created_at >= ? AND outbound_session_id IS NOT NULL`
+      limitPlaceholder = '?'
+    }
+
+    // Single-pass CTE: computes exact totals, one-off counts, per-session aggregates,
+    // and latest row metadata via ROW_NUMBER() without correlated per-session subqueries.
+    const sql = `
+      WITH scoped AS (
+        ${scopedSql}
+      ),
+      ranked AS (
+        SELECT *,
+               ${CONVERSATION_KEY_SQL} AS sid,
+               ROW_NUMBER() OVER (
+                 PARTITION BY ${CONVERSATION_KEY_SQL}
+                 ORDER BY created_at DESC, id DESC
+               ) AS rn
+        FROM scoped
+      ),
+      agg AS (
+        SELECT sid,
+               MAX(created_at) AS last_at,
+               MIN(created_at) AS first_at,
+               COUNT(*) AS requests,
+               SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) + COALESCE(cache_read_tokens, 0) + COALESCE(cache_creation_tokens, 0)) AS tokens,
+               COALESCE(SUM(total_cost), 0) AS cost,
+               CASE WHEN COUNT(*) = 1 AND SUM(COALESCE(has_tools, 0)) = 0 THEN 1 ELSE 0 END AS one_off
+        FROM ranked
+        GROUP BY sid
+      ),
+      totals AS (
+        SELECT COUNT(*) AS total,
+               COALESCE(SUM(one_off), 0) AS one_off_total
+        FROM agg
+      )
+      SELECT a.sid, a.last_at, a.first_at, a.requests, a.tokens, a.cost, a.one_off,
+             r.session_id AS client_session_id, r.user_id, r.api_key_id, r.vm_id, r.model, r.status, r.duration_ms,
+             COALESCE(r.final_account_id, r.account_id) AS account,
+             t.total AS _total, t.one_off_total AS _one_off_total
+      FROM agg a
+      JOIN ranked r ON r.sid = a.sid AND r.rn = 1
+      CROSS JOIN totals t
+      ORDER BY a.one_off ASC, a.last_at DESC
+      LIMIT ${limitPlaceholder}
+    `
+    return { sql, params }
+  }
+
+  async _activeSessionsPgAsync(
+    pgPool,
+    { minutes = 5, limit = 50, owner_user_id = null, now = Date.now(), cache = this._cache } = {},
+  ) {
+    const mins = clampInt(minutes, 1, 1440, 5)
+    const n = clampInt(limit, 1, 200, 50)
+    const ownerId = owner_user_id ? String(owner_user_id).trim() : null
+    const sinceIso = new Date(now - mins * 60_000).toISOString()
+    const ownerKeyIds = ownerId ? [...(await loadOwnerKeyIdsAsync(this.db, ownerId, { cache }))] : []
+    const { sql, params } = this._buildActiveSessionsSql({ sinceIso, ownerId, ownerKeyIds, pg: true })
+    const res = await pgPool.query(sql, [...params, n])
+    const rows = res?.rows || []
+    const total = rows.length ? num(rows[0]._total) : 0
+    const oneOffTotal = rows.length ? num(rows[0]._one_off_total) : 0
+    return {
+      _rawRows: true,
+      minutes: mins,
+      total,
+      oneOffTotal,
+      rows,
+    }
+  }
+
   /**
    * Conversations with a completed request in the last `minutes`, grouped by the
    * caller's session_id (falling back to the outbound id). Grouping by outbound id
    * splits one conversation into many: side requests (title / topic / suggestion
    * forks) mint their own session id while sharing the main prompt cache.
    */
-  activeSessions({ minutes = 5, limit = 50, owner_user_id = null, now = Date.now() } = {}) {
+  activeSessions({ minutes = 5, limit = 50, owner_user_id = null, now = Date.now(), _rawRows = false } = {}) {
     const mins = clampInt(minutes, 1, 1440, 5)
     const n = clampInt(limit, 1, 200, 50)
-    const where = ['created_at >= ?', 'outbound_session_id IS NOT NULL']
-    const params = [new Date(now - mins * 60_000).toISOString()]
-    const own = ownerPred(owner_user_id)
-    if (own.sql) {
-      where.push(own.sql)
-      params.push(...own.params)
+    const ownerId = owner_user_id ? String(owner_user_id).trim() : null
+    const sinceIso = new Date(now - mins * 60_000).toISOString()
+    const ownerKeyIds = ownerId ? [...loadOwnerKeyIds(this.db, ownerId, { cache: this._cache })] : []
+    const { sql, params } = this._buildActiveSessionsSql({ sinceIso, ownerId, ownerKeyIds, pg: false })
+    const rows = this.db.prepare(sql).all(...params, n)
+    const total = rows.length ? num(rows[0]._total) : 0
+    const oneOffTotal = rows.length ? num(rows[0]._one_off_total) : 0
+    if (_rawRows === true) {
+      return {
+        _rawRows: true,
+        minutes: mins,
+        total,
+        oneOffTotal,
+        rows,
+      }
     }
-    const cond = `WHERE ${where.join(' AND ')}`
-    // "One-off" = a conversation key seen once with no tools: side requests (title /
-    // topic forks) that mint their own session id. Counted apart, never merged.
-    const counts = this.db
-      .prepare(`
-      SELECT COUNT(*) AS total,
-             COALESCE(SUM(CASE WHEN c.requests = 1 AND c.tools = 0 THEN 1 ELSE 0 END), 0) AS one_off
-      FROM (
-        SELECT COUNT(*) AS requests, SUM(IFNULL(has_tools, 0)) AS tools
-        FROM usage_logs ${cond}
-        GROUP BY ${CONVERSATION_KEY_SQL}
-      ) c
-    `)
-      .get(...params)
-    const total = counts.total
-    // Aggregate first, then pull the newest row per session by id; SQLite's
-    // bare-column-with-MAX shortcut is undefined once MIN() is also present.
-    const rows = this.db
-      .prepare(`
-      WITH s AS (
-        SELECT ${CONVERSATION_KEY_SQL} AS sid,
-               MAX(created_at) AS last_at,
-               MIN(created_at) AS first_at,
-               COUNT(*) AS requests,
-               SUM(IFNULL(input_tokens, 0) + IFNULL(output_tokens, 0) + IFNULL(cache_read_tokens, 0) + IFNULL(cache_creation_tokens, 0)) AS tokens,
-               COALESCE(SUM(total_cost), 0) AS cost,
-               CASE WHEN COUNT(*) = 1 AND SUM(IFNULL(has_tools, 0)) = 0 THEN 1 ELSE 0 END AS one_off
-        FROM usage_logs ${cond}
-        GROUP BY ${CONVERSATION_KEY_SQL}
-        ORDER BY one_off ASC, last_at DESC
-        LIMIT ?
-      )
-      SELECT s.*, l.session_id AS client_session_id, l.user_id, l.api_key_id, l.vm_id, l.model, l.status, l.duration_ms,
-             COALESCE(l.final_account_id, l.account_id) AS account
-      FROM s
-      JOIN usage_logs l ON l.id = (
-        SELECT id FROM usage_logs
-        WHERE ${CONVERSATION_KEY_SQL} = s.sid AND created_at = s.last_at${own.sql ? ` AND ${own.sql}` : ''}
-        ORDER BY id DESC LIMIT 1
-      )
-      ORDER BY s.one_off ASC, s.last_at DESC
-    `)
-      .all(...params, n, ...own.params)
-    const names = lookupNames(this.db, {
-      userIds: rows.map((r) => r.user_id),
-      keyIds: rows.map((r) => r.api_key_id),
-      vmIds: rows.map((r) => r.vm_id),
-      accountIds: rows.map((r) => r.account),
-    })
+    const names = lookupNames(
+      this.db,
+      {
+        userIds: rows.map((r) => r.user_id),
+        keyIds: rows.map((r) => r.api_key_id),
+        vmIds: rows.map((r) => r.vm_id),
+        accountIds: rows.map((r) => r.account),
+      },
+      { cache: this._cache },
+    )
     return {
       minutes: mins,
-      total: num(total),
-      oneOffTotal: num(counts.one_off),
-      sessions: rows.map((r) => ({
-        sessionId: r.sid,
-        oneOff: r.one_off === 1,
-        clientSessionId: r.client_session_id ?? null,
-        userName: r.user_id ? (names.users.get(r.user_id) ?? null) : null,
-        keyName: r.api_key_id ? (names.keys.get(r.api_key_id) ?? null) : null,
-        providerName: r.account ? (names.accounts.get(r.account) ?? r.account) : null,
-        vmId: r.vm_id ?? null,
-        vmName: r.vm_id ? (names.vms.get(r.vm_id) ?? r.vm_id) : null,
-        model: r.model ?? null,
-        firstAt: r.first_at,
-        lastAt: r.last_at,
-        requests: num(r.requests),
-        lastStatus: nullableNum(r.status),
-        lastDurationMs: nullableNum(r.duration_ms),
-        totalTokens: num(r.tokens),
-        totalCost: num(r.cost),
-      })),
+      total,
+      oneOffTotal,
+      sessions: rows.map((r) => mapRawActiveSessionRow(r, names)),
+    }
+  }
+
+  /**
+   * Active sessions backed by DashboardCache SWR (5s fresh / 15s hard TTL) +
+   * real-time `LiveLogCache` overlay (`in_progress`, `inflight_count`, and live-only
+   * sessions not yet persisted to PG). Strictly enforces tenant isolation.
+   */
+  async activeSessionsAsync(
+    { minutes = 5, limit = 50, owner_user_id = null, now = Date.now(), bypass = false } = {},
+    { baseLoader = null, cache = this._cache } = {},
+  ) {
+    const mins = clampInt(minutes, 1, 1440, 5)
+    const n = clampInt(limit, 1, 200, 50)
+    const ownerId = owner_user_id ? String(owner_user_id).trim() : null
+    const runtime = resolveCacheRuntime(cache)
+    const useCache = !bypass && shouldUseSharedCache(this.db, cache)
+    const dashboard = useCache ? runtime?.dashboard : null
+    const liveLogs = runtime?.liveLogs
+
+    const loadBase = async () => {
+      const opts = { minutes: mins, limit: n, owner_user_id: ownerId, now, _rawRows: true }
+      let raw
+      if (typeof baseLoader === 'function') {
+        raw = await baseLoader(opts)
+      } else if (this.db?.engine === 'postgres') {
+        const pgPool = getPgPool()
+        raw =
+          pgPool && typeof pgPool.query === 'function'
+            ? await this._activeSessionsPgAsync(pgPool, { ...opts, cache })
+            : this.activeSessions(opts)
+      } else {
+        raw = this.activeSessions(opts)
+      }
+      if (raw && raw._rawRows === true) {
+        const rows = Array.isArray(raw.rows) ? raw.rows : []
+        const names = await lookupNamesAsync(
+          this.db,
+          {
+            userIds: rows.map((r) => r.user_id),
+            keyIds: rows.map((r) => r.api_key_id),
+            vmIds: rows.map((r) => r.vm_id),
+            accountIds: rows.map((r) => r.account),
+          },
+          { cache },
+        )
+        return {
+          minutes: raw.minutes ?? mins,
+          total: num(raw.total),
+          oneOffTotal: num(raw.oneOffTotal),
+          sessions: rows.map((r) => mapRawActiveSessionRow(r, names)),
+        }
+      }
+      return raw || { minutes: mins, total: 0, oneOffTotal: 0, sessions: [] }
+    }
+
+    const base =
+      dashboard && typeof dashboard.getOrSetSWR === 'function'
+        ? await dashboard.getOrSetSWR(
+            'active-sessions',
+            { minutes: mins, limit: n, owner: ownerId || '__all__' },
+            loadBase,
+            { freshTtlMs: ACTIVE_SESSIONS_FRESH_TTL_MS, ttlMs: ACTIVE_SESSIONS_HARD_TTL_MS, bypass },
+          )
+        : await loadBase()
+
+    const baseSessions = Array.isArray(base?.sessions) ? base.sessions : []
+    const sessionKeys = uniq(baseSessions.flatMap((s) => [s.sessionId, s.clientSessionId]))
+
+    let concMap = new Map()
+    let rawLiveInflight = []
+    let preloadedOwnerKeys = null
+    if (liveLogs) {
+      const [countsRes, liveRes, ownerKeysRes] = await Promise.all([
+        !ownerId && sessionKeys.length && typeof liveLogs.getActiveSessionCounts === 'function'
+          ? liveLogs.getActiveSessionCounts(sessionKeys).catch(() => new Map())
+          : Promise.resolve(new Map()),
+        typeof liveLogs.listLiveAndRecent === 'function'
+          ? liveLogs
+              .listLiveAndRecent({
+                limit: Math.min(500, Math.max(n * 4, 200)),
+                ownerUserId: null,
+                includeRecent: false,
+                now,
+              })
+              .catch(() => [])
+          : Promise.resolve([]),
+        ownerId ? loadOwnerKeyIdsAsync(this.db, ownerId, { cache }) : Promise.resolve(null),
+      ])
+      if (countsRes instanceof Map) concMap = countsRes
+      if (Array.isArray(liveRes)) rawLiveInflight = liveRes
+      preloadedOwnerKeys = ownerKeysRes
+    }
+
+    let ownerKeyIdsLoaded = preloadedOwnerKeys != null
+    let ownerKeyIds = preloadedOwnerKeys
+    const getOwnerKeyIds = () => {
+      if (!ownerKeyIdsLoaded) {
+        ownerKeyIdsLoaded = true
+        ownerKeyIds = loadOwnerKeyIds(this.db, ownerId, { cache })
+      }
+      return ownerKeyIds
+    }
+
+    const liveBySession = new Map()
+    const windowCutoff = now - mins * 60_000
+    for (const entry of rawLiveInflight) {
+      if (entry?.in_flight !== true) continue
+      if (!entryBelongsToOwner(entry, ownerId, getOwnerKeyIds)) continue
+      const sid = conversationKeyOf(entry)
+      if (!sid) continue
+      const startedMs = Number(entry._live?.started_at ?? entry.started_at) || Date.parse(entry.created_at || '') || now
+      if (startedMs < windowCutoff) continue
+      const list = liveBySession.get(sid) || []
+      list.push(entry)
+      liveBySession.set(sid, list)
+    }
+
+    const existingIds = new Set()
+    const overlaid = baseSessions.map((s) => {
+      existingIds.add(s.sessionId)
+      if (s.clientSessionId) existingIds.add(s.clientSessionId)
+      const liveGroup =
+        liveBySession.get(s.sessionId) || (s.clientSessionId ? liveBySession.get(s.clientSessionId) : null) || []
+      const liveCount = ownerId
+        ? liveGroup.length
+        : Math.max(
+            concMap.get(s.sessionId) || 0,
+            s.clientSessionId ? concMap.get(s.clientSessionId) || 0 : 0,
+            liveGroup.length,
+          )
+      let lastAt = s.lastAt
+      if (liveGroup.length) {
+        for (const e of liveGroup) {
+          const ms = Number(e._live?.started_at ?? e.started_at) || Date.parse(e.created_at || '') || 0
+          const iso = ms > 0 ? new Date(ms).toISOString() : null
+          if (iso && (!lastAt || iso > lastAt)) lastAt = iso
+        }
+      }
+      const inProgress = liveCount > 0
+      return {
+        ...s,
+        lastAt,
+        in_progress: inProgress,
+        inProgress,
+        inflight_count: liveCount,
+        inflightCount: liveCount,
+      }
+    })
+
+    // Synthesize live-only active sessions that have no completed PG row yet.
+    const liveOnlyGroups = []
+    for (const [sid, group] of liveBySession) {
+      if (existingIds.has(sid)) continue
+      liveOnlyGroups.push([sid, group])
+    }
+
+    let addedCount = 0
+    if (liveOnlyGroups.length) {
+      const flat = liveOnlyGroups.flatMap(([, g]) => g)
+      const liveNames = await lookupNamesAsync(
+        this.db,
+        {
+          userIds: flat.map((e) => e.user_id),
+          keyIds: flat.map((e) => e.api_key_id),
+          vmIds: flat.map((e) => e._live?.vm_id ?? e.vm_id),
+          accountIds: flat.map((e) => e._live?.account_id ?? e.final_account_id ?? e.account_id),
+        },
+        { cache },
+      )
+      for (const [sid, group] of liveOnlyGroups) {
+        let earliestMs = Infinity
+        let latestMs = 0
+        let newest = group[0]
+        for (const e of group) {
+          const ms = Number(e._live?.started_at ?? e.started_at) || Date.parse(e.created_at || '') || now
+          if (ms < earliestMs) earliestMs = ms
+          if (ms >= latestMs) {
+            latestMs = ms
+            newest = e
+          }
+        }
+        const vmId = newest._live?.vm_id ?? newest.vm_id ?? null
+        const accountId = newest._live?.account_id ?? newest.final_account_id ?? newest.account_id ?? null
+        const count = group.length
+        const slotView = resolveLogSlotView(vmId, accountId, liveNames)
+        overlaid.push({
+          sessionId: sid,
+          oneOff: false,
+          clientSessionId: newest.session_id ?? null,
+          userName: newest.user_id ? (liveNames.users.get(String(newest.user_id)) ?? null) : null,
+          keyName: newest.api_key_id ? (liveNames.keys.get(String(newest.api_key_id)) ?? null) : null,
+          providerName: slotView.providerName,
+          vmId,
+          vmName: slotView.vmName,
+          vmCode: slotView.vmCode,
+          vmEmail: slotView.vmEmail,
+          vmDisplayName: slotView.vmDisplayName,
+          model: newest.model ?? newest.requested_model ?? null,
+          firstAt: new Date(Number.isFinite(earliestMs) ? earliestMs : now).toISOString(),
+          lastAt: new Date(latestMs > 0 ? latestMs : now).toISOString(),
+          requests: count,
+          lastStatus: null,
+          lastDurationMs: Math.max(0, now - (latestMs > 0 ? latestMs : now)),
+          totalTokens: 0,
+          totalCost: 0,
+          in_progress: true,
+          inProgress: true,
+          inflight_count: count,
+          inflightCount: count,
+        })
+        addedCount += 1
+      }
+    }
+
+    overlaid.sort((a, b) => {
+      const oa = a.oneOff ? 1 : 0
+      const ob = b.oneOff ? 1 : 0
+      if (oa !== ob) return oa - ob
+      const pa = a.in_progress ? 1 : 0
+      const pb = b.in_progress ? 1 : 0
+      if (pb !== pa) return pb - pa
+      return String(b.lastAt || '').localeCompare(String(a.lastAt || ''))
+    })
+
+    return {
+      minutes: base?.minutes ?? mins,
+      total: num(base?.total) + addedCount,
+      oneOffTotal: num(base?.oneOffTotal),
+      sessions: overlaid.slice(0, n),
     }
   }
 
@@ -865,6 +2369,82 @@ export class UsageLogsView {
       yesterdayRequests: num(yesterday.requests),
       yesterdayCost: num(yesterday.cost),
       yesterdayAvgDurationMs: avg(yesterday.avg_duration_ms),
+    }
+  }
+
+  /**
+   * Overview cards backed by DashboardCache SWR (5s fresh / 15s hard TTL, scoped by
+   * tz + owner) with real-time `LiveLogCache` in-flight count overlaid on every read.
+   */
+  async overviewAsync(
+    { tz = 'UTC', owner_user_id = null, now = Date.now(), bypass = false } = {},
+    { baseLoader = null, cache = this._cache } = {},
+  ) {
+    const zone = reportTimezone(tz)
+    const ownerId = owner_user_id ? String(owner_user_id).trim() : null
+    const runtime = resolveCacheRuntime(cache)
+    const useCache = !bypass && shouldUseSharedCache(this.db, cache)
+    const dashboard = useCache ? runtime?.dashboard : null
+    const liveLogs = runtime?.liveLogs
+
+    const loadBase = async () => {
+      const opts = { tz: zone, owner_user_id: ownerId, now }
+      if (typeof baseLoader === 'function') return baseLoader(opts)
+      return this.overview(opts)
+    }
+
+    const loadInflight = async () => {
+      if (!liveLogs) return 0
+      try {
+        if (!ownerId && typeof liveLogs.getInflightCount === 'function') {
+          return Math.max(0, Number(await liveLogs.getInflightCount({ now })) || 0)
+        }
+        if (typeof liveLogs.listLiveAndRecent === 'function') {
+          const [entries, preloadedOwnerKeys] = await Promise.all([
+            liveLogs.listLiveAndRecent({
+              limit: 500,
+              ownerUserId: null,
+              includeRecent: false,
+              now,
+            }),
+            ownerId ? loadOwnerKeyIdsAsync(this.db, ownerId, { cache }) : Promise.resolve(null),
+          ])
+          let ownerKeyIdsLoaded = preloadedOwnerKeys != null
+          let ownerKeyIds = preloadedOwnerKeys
+          const getOwnerKeyIds = () => {
+            if (!ownerKeyIdsLoaded) {
+              ownerKeyIdsLoaded = true
+              ownerKeyIds = loadOwnerKeyIds(this.db, ownerId, { cache })
+            }
+            return ownerKeyIds
+          }
+          let count = 0
+          for (const e of entries || []) {
+            if (e?.in_flight === true && entryBelongsToOwner(e, ownerId, getOwnerKeyIds)) count += 1
+          }
+          return count
+        }
+      } catch {
+        return 0
+      }
+      return 0
+    }
+
+    const [base, inflightCount] = await Promise.all([
+      dashboard && typeof dashboard.getOrSetSWR === 'function'
+        ? dashboard.getOrSetSWR('overview', { tz: zone, owner: ownerId || '__all__' }, loadBase, {
+            freshTtlMs: OVERVIEW_FRESH_TTL_MS,
+            ttlMs: OVERVIEW_HARD_TTL_MS,
+            bypass,
+          })
+        : loadBase(),
+      loadInflight(),
+    ])
+
+    return {
+      ...base,
+      inflightCount,
+      inflight_count: inflightCount,
     }
   }
 }

@@ -353,3 +353,119 @@ test('Claude family session limits round-trip through package export, import, an
   assert.equal(saved.policy.maxSubagentsPerSession, null)
   assert.equal(saved.policy.maxSubagentsPerSessionOverride, false)
 })
+
+test('crag-debian13 & debian-13 package import auto-closes to dataplane=crag, rejects openai, and honors deferredCrag on bring-up', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-vm-pkg-cd13-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const pool = makePool(t)
+
+  // 1. Both canonical crag-debian13 and alias debian-13 auto-close to dataplane='crag' + crag_kernel_version='v2' even when dataplane='wrap'
+  for (const [id, kernel] of [
+    ['vm-cd13-a', 'crag-debian13'],
+    ['vm-cd13-b', 'debian-13'],
+  ]) {
+    const doc = claudePackage(id)
+    doc.vm.kernel = kernel
+    doc.vm.dataplane = 'wrap'
+    const parsed = parseVmPackage(doc)
+    assert.equal(parsed.ok, true, parsed.error?.message)
+    assert.equal(parsed.value.vm.kernel, 'crag-debian13')
+    assert.equal(parsed.value.vm.dataplane, 'crag')
+    assert.equal(parsed.value.vm.crag_kernel_version, 'v2')
+  }
+
+  // 2. OpenAI/Codex package with crag-debian13 is rejected cleanly
+  const badCodex = {
+    type: 'vm2api-vm-package',
+    version: 1,
+    vm: { id: 'vm-bad-gpt', platform: 'openai', family: 'codex', kernel: 'crag-debian13' },
+  }
+  const badParsed = parseVmPackage(badCodex)
+  assert.equal(badParsed.ok, false)
+  assert.equal(badParsed.error.code, 'invalid_create_dataplane')
+
+  // 3. POST /api/panel/vms/package bringUpImportedVm keeps status='stopped' (deferredCrag) when CRAG slot quota is full
+  const doc = claudePackage('vm-cd13-deferred')
+  doc.vm.kernel = 'crag-debian13'
+  doc.vm.dataplane = ''
+  doc.proxy = { kind: 'local' }
+  const response = {}
+  const handlePanel = createPanelHandler({
+    cfg: { paths: { project: root } },
+    proxyPool: pool,
+    accountQuota: {
+      ensure() {},
+      rebindToVm() {},
+      ingestOAuthUsage() {},
+      snapshot: () => ({ accounts: [] }),
+      repo: { get: () => ({ unified: {} }), save() {} },
+    },
+    startSlotReady: async () => ({ ok: false, code: 'slot_limit_reached', error: 'CRAG 槽位额度不足' }),
+    requireAuth(req) {
+      req.apiKeyKind = 'master'
+      req.panelRole = 'admin'
+      return true
+    },
+    json(_res, status, payload) {
+      response.status = status
+      response.body = payload
+      return true
+    },
+    readBody: async () => doc,
+  })
+  await handlePanel({ method: 'POST' }, {}, new URL('http://localhost/api/panel/vms/package'))
+  assert.equal(response.status, 201, JSON.stringify(response.body))
+  assert.equal(response.body.data.vm.kernel, 'crag-debian13')
+  assert.equal(response.body.data.vm.dataplane, 'crag')
+  assert.equal(response.body.data.vm.status, 'stopped')
+  assert.equal(response.body.data.start_error, 'CRAG 槽位额度不足')
+  const saved = JSON.parse(fs.readFileSync(path.join(root, 'vms', 'vm-cd13-deferred.json'), 'utf8'))
+  assert.equal(saved.kernel, 'crag-debian13')
+  assert.equal(saved.dataplane, 'crag')
+  assert.equal(saved.crag_kernel_version, 'v2')
+  assert.equal(saved.status, 'stopped')
+})
+
+test('commitVmPackage persists slot_code/slot_seq and migrates legacy default names while keeping custom names', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-vm-pkg-slotcode-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const pool = makePool(t)
+  const { createDatabase } = await import('../../src/lib/db/database.mjs')
+  const { createSlotIdentityRegistry } = await import('../../src/lib/vm/slot-code.mjs')
+  const { commitVmPackage } = await import('../../src/lib/vm/vm-package.mjs')
+  const db = createDatabase({ dbPath: path.join(root, 'pkg.sqlite') })
+  t.after(() => db.close())
+  const slotRegistry = createSlotIdentityRegistry({ db })
+
+  const legacyDoc = claudePackage('vm-01')
+  legacyDoc.vm.name = '01'
+  legacyDoc.proxy = { kind: 'local' }
+  const r1 = await commitVmPackage({
+    projectRoot: root,
+    parsed: parseVmPackage(legacyDoc),
+    mode: 'create',
+    proxyPool: pool,
+    slotRegistry,
+  })
+  assert.equal(r1.ok, true, JSON.stringify(r1))
+  const disk1 = JSON.parse(fs.readFileSync(path.join(root, 'vms', 'vm-01.json'), 'utf8'))
+  assert.equal(disk1.slot_code, 'vm-a-01')
+  assert.equal(disk1.slot_seq, 1)
+  assert.equal(disk1.name, 'vm-a-01')
+
+  const customDoc = claudePackage('vm-02')
+  customDoc.vm.name = '包内主号'
+  customDoc.proxy = { kind: 'local' }
+  const r2 = await commitVmPackage({
+    projectRoot: root,
+    parsed: parseVmPackage(customDoc),
+    mode: 'create',
+    proxyPool: pool,
+    slotRegistry,
+  })
+  assert.equal(r2.ok, true, JSON.stringify(r2))
+  const disk2 = JSON.parse(fs.readFileSync(path.join(root, 'vms', 'vm-02.json'), 'utf8'))
+  assert.equal(disk2.slot_code, 'vm-a-02')
+  assert.equal(disk2.slot_seq, 2)
+  assert.equal(disk2.name, '包内主号')
+})

@@ -16,6 +16,18 @@ const pool = createPgPool(pgConfig, { maxOverride: pgConfig?.syncPoolMax ?? pgCo
 /** Per-port transaction state: each connected client can pin its own pg.Client inside a tx. */
 const portStates = new Map()
 
+function wakeAllPortsDead() {
+  for (const state of portStates.values()) {
+    const signal = state.signal
+    if (!signal || signal.length < 2) continue
+    try {
+      Atomics.store(signal, 1, 1)
+      Atomics.add(signal, 0, 1)
+      Atomics.notify(signal, 0)
+    } catch {}
+  }
+}
+
 function serializeError(err) {
   return {
     message: String(err?.message || err),
@@ -52,11 +64,20 @@ async function runStatementOnExecutor(executor, op, rawSql, rawParams) {
 
 async function handlePortMessage(port, state, msg) {
   const signal = msg?.sab ? new Int32Array(msg.sab) : null
+  if (signal) state.signal = signal
   const reply = (payload) => {
-    port.postMessage(payload)
+    try {
+      port.postMessage(payload)
+    } catch (postErr) {
+      port.postMessage({
+        id: payload?.id ?? msg?.id,
+        ok: false,
+        error: serializeError(postErr),
+      })
+    }
     if (signal) {
-      Atomics.store(signal, 0, 1)
-      Atomics.notify(signal, 0, 1)
+      Atomics.add(signal, 0, 1)
+      Atomics.notify(signal, 0)
     }
   }
 
@@ -79,14 +100,19 @@ async function handlePortMessage(port, state, msg) {
     }
 
     if (op === 'commit') {
-      if (state.txClient) {
-        const client = state.txClient
-        state.txClient = null
-        try {
-          await client.query('COMMIT')
-        } finally {
-          client.release()
-        }
+      if (!state.txClient) {
+        throw Object.assign(new Error('no active PostgreSQL transaction to commit'), { code: '25P01' })
+      }
+      const client = state.txClient
+      state.txClient = null
+      let commitFailed = false
+      try {
+        await client.query('COMMIT')
+      } catch (err) {
+        commitFailed = true
+        throw err
+      } finally {
+        client.release(commitFailed)
       }
       reply({ id, ok: true, result: { inTransaction: false } })
       return
@@ -96,11 +122,13 @@ async function handlePortMessage(port, state, msg) {
       if (state.txClient) {
         const client = state.txClient
         state.txClient = null
+        let rollbackFailed = false
         try {
           await client.query('ROLLBACK')
         } catch {
+          rollbackFailed = true
         } finally {
-          client.release()
+          client.release(Boolean(msg.destroyClient) || rollbackFailed)
         }
       }
       reply({ id, ok: true, result: { inTransaction: false } })
@@ -124,14 +152,19 @@ async function handlePortMessage(port, state, msg) {
           continue
         }
         if (/^\s*COMMIT\s*$/i.test(stmt)) {
-          if (state.txClient) {
-            const client = state.txClient
-            state.txClient = null
-            try {
-              await client.query('COMMIT')
-            } finally {
-              client.release()
-            }
+          if (!state.txClient) {
+            throw Object.assign(new Error('no active PostgreSQL transaction to commit'), { code: '25P01' })
+          }
+          const client = state.txClient
+          state.txClient = null
+          let commitFailed = false
+          try {
+            await client.query('COMMIT')
+          } catch (err) {
+            commitFailed = true
+            throw err
+          } finally {
+            client.release(commitFailed)
           }
           continue
         }
@@ -139,11 +172,13 @@ async function handlePortMessage(port, state, msg) {
           if (state.txClient) {
             const client = state.txClient
             state.txClient = null
+            let rollbackFailed = false
             try {
               await client.query('ROLLBACK')
             } catch {
+              rollbackFailed = true
             } finally {
-              client.release()
+              client.release(rollbackFailed)
             }
           }
           continue
@@ -184,7 +219,7 @@ async function handlePortMessage(port, state, msg) {
 }
 
 function attachPort(port) {
-  const state = { txClient: null, queue: Promise.resolve() }
+  const state = { txClient: null, queue: Promise.resolve(), signal: null }
   portStates.set(port, state)
 
   // Serialize messages per port so BEGIN -> queries -> COMMIT execute in strict order,
@@ -212,6 +247,7 @@ parentPort.on('message', async (msg) => {
     return
   }
   if (msg?.op === 'shutdown') {
+    wakeAllPortsDead()
     for (const [port, state] of portStates) {
       if (state.txClient) {
         const client = state.txClient
@@ -231,6 +267,14 @@ parentPort.on('message', async (msg) => {
     } catch {}
     parentPort.postMessage({ shutdown: true })
   }
+})
+
+process.on('uncaughtException', (err) => {
+  wakeAllPortsDead()
+  try {
+    console.error('[pg-sync-worker] uncaughtException:', err?.message || err)
+  } catch {}
+  process.exit(1)
 })
 
 pool

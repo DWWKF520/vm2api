@@ -6,10 +6,14 @@ import {
 } from '@/lib/cred-type'
 import { cn } from '@/lib/utils'
 import {
-  compactEmail,
+  isAutoSlotName,
   kindFromModel,
   platformLabelOf,
   slotAccountLabel,
+  slotCodeOf,
+  slotCustomName,
+  slotRawEmail,
+  slotUnboundLabel,
   type VmKind,
   vmKindOf,
 } from '@/lib/vm-kind'
@@ -25,22 +29,25 @@ export function PlatformChip({
 }) {
   const resolved = kind ?? (vm?.gemini ? 'gemini' : vmKindOf(vm))
   const gpt = resolved === 'codex'
+  const gemini = resolved === 'gemini'
   return (
     <span
       className={cn(
         'inline-flex shrink-0 items-center rounded-[5px] border px-1.5 py-0.5 text-[10px] leading-none font-semibold tracking-[0.03em]',
-        gpt
-          ? 'border-[color:var(--tier-codex-border)] text-[color:var(--tier-codex-fg)]'
-          : 'border-[color:var(--tier-pro-border)] text-[color:var(--tier-pro-fg)]',
+        gemini
+          ? 'border-[color:var(--tier-gemini-border)] text-[color:var(--tier-gemini-fg)]'
+          : gpt
+            ? 'border-[color:var(--tier-codex-border)] text-[color:var(--tier-codex-fg)]'
+            : 'border-[color:var(--tier-pro-border)] text-[color:var(--tier-pro-fg)]',
         className
       )}
     >
-      {resolved === 'gemini' ? 'Gemini' : platformLabelOf(resolved)}
+      {gemini ? 'Gemini' : platformLabelOf(resolved)}
     </span>
   )
 }
 
-/** `[Claude|GPT] 邮箱`。`compact` 给卡片 / 表格：字号下调并缩短本地段。 */
+/** `[Claude|GPT|Gemini] [编号] 邮箱`。优先展示完整邮箱（CSS truncate，不做破坏性截断）。 */
 export function SlotIdentity({
   vm,
   vmId,
@@ -49,6 +56,7 @@ export function SlotIdentity({
   protocol,
   emptyLabel,
   compact = false,
+  showSlotCode = false,
   className,
 }: {
   vm?: Vm
@@ -58,14 +66,38 @@ export function SlotIdentity({
   protocol?: string | null
   emptyLabel?: string
   compact?: boolean
+  showSlotCode?: boolean
   className?: string
 }) {
-  const kind = vm ? vmKindOf(vm) : kindFromModel(model, protocol)
-  const full = slotAccountLabel(vm, { email, vmId, emptyLabel })
-  // 有自定义名称时优先展示名称（识别靠名称体系），账号地址放悬停提示
-  const name = String(vm?.name || '').trim()
-  const shown = name || (compact && full.includes('@') ? compactEmail(full) : full)
-  const tip = name ? `${name} · ${full}` : full.includes('@') ? full : undefined
+  const kind: VmKind | 'gemini' = vm?.gemini
+    ? 'gemini'
+    : vm
+      ? vmKindOf(vm)
+      : kindFromModel(model, protocol)
+  const rawEmail = slotRawEmail(vm, email)
+  const code = slotCodeOf(vm)
+  const customName = slotCustomName(vm, email)
+  const nonAutoId = vm && !code && vm.id && !isAutoSlotName(vm.id) ? vm.id : ''
+  const shown =
+    rawEmail ||
+    customName ||
+    nonAutoId ||
+    (vm
+      ? slotUnboundLabel(vm, emptyLabel)
+      : slotAccountLabel(undefined, {
+          email: rawEmail || email,
+          vmId,
+          emptyLabel,
+        }))
+  const isUnbound = Boolean(vm && !rawEmail && !customName && !nonAutoId)
+  const tipParts = Array.from(
+    new Set(
+      [code, rawEmail, customName, String(vm?.id || vmId || '').trim()].filter(
+        Boolean
+      )
+    )
+  )
+  const tip = tipParts.length > 0 ? tipParts.join(' · ') : undefined
   return (
     <span
       className={cn(
@@ -76,7 +108,22 @@ export function SlotIdentity({
       title={tip}
     >
       <PlatformChip kind={kind} />
-      <span className='min-w-0 flex-1 truncate'>{shown}</span>
+      {showSlotCode && code ? (
+        <span
+          data-slot-code={code}
+          className='shrink-0 rounded border border-border/70 bg-muted/60 px-1 py-0.5 font-mono text-[10px] leading-none font-medium text-muted-foreground tabular-nums'
+        >
+          {code}
+        </span>
+      ) : null}
+      <span
+        className={cn(
+          'min-w-0 flex-1 truncate',
+          isUnbound && 'text-muted-foreground'
+        )}
+      >
+        {shown}
+      </span>
     </span>
   )
 }

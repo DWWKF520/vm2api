@@ -1,17 +1,22 @@
+import { canRepairAdaptiveThinking, normalizeThinkingForModel } from '../protocol/thinking.mjs'
+import { removeCacheControlFields } from '../protocol/cache-ttl.mjs'
+import { flattenSearchResultHistory, rectifyUnofficialRequestForRetry } from '../protocol/request-rectifier.mjs'
 import {
   assistantStopReason,
   assistantVisibleOutput,
+  classify503Subcategory,
+  extractCragLicenseCode,
   isCompleteAssistantMessage,
   isClientCancelledResult,
   isIncompleteAssistantMessage,
   isThirdPartyClientMessage,
-  isUnanswerablePromptMessage,
+  isUsagePolicyErrorMessage,
   isWrapConnectionError,
   ErrorCode,
 } from '../core/errors.mjs'
 import { isContentPolicyErrorCode } from '../core/refusal-guard.mjs'
 import { isPlanLimitMessage, parseLimitResetFromMessage, parseResetMs } from './quota-window.mjs'
-import { attachFailureDecision } from './unit-decision.mjs'
+import { attachFailureDecision, isGrantRevokedText } from './unit-decision.mjs'
 
 const ENTITLEMENT_PATTERNS = [
   /extra usage required/i,
@@ -34,7 +39,44 @@ const ORGANIZATION_DISABLED_PATTERNS = [
   /organization has been disabled/i,
   /oauth authentication is currently not allowed/i,
   /organization.*(?:blocked|banned|disabled)/i,
+  /account_deactivated/i,
+  /workspace_deactivated/i,
 ]
+
+// Static Pydantic / request-schema validation 400s fail the same way on every
+// healthy slot and must not open the unit circuit breaker.
+const DETERMINISTIC_REQUEST_SCHEMA_400_PATTERNS = [
+  /\b(?:tools|messages|system)\.\d+[^:]*:\s*(?:extra inputs are not permitted|input tag\b.+\bdoes not match|field required|input should be|string should have|list should have)/i,
+  /\b(?:input_schema|tool_choice|output_config|thinking|max_tokens)\b[^:]*:\s*(?:extra inputs are not permitted|field required|input should be|greater than|less than)/i,
+]
+
+function isDeterministicRequestSchema400(message) {
+  const text = String(message || '')
+  if (!text) return false
+  return DETERMINISTIC_REQUEST_SCHEMA_400_PATTERNS.some((pattern) => pattern.test(text))
+}
+
+/**
+ * The org refuses this seat. Shared by the runtime 400/401/403 classifier and
+ * the official /usage probe pipeline so both park the slot on the same
+ * wording — a probe hit parks without waiting for real traffic to trip it.
+ * `usage_error` may be a structured object (crs-usage-probe falls back to the
+ * whole error body), so extract the human text before matching.
+ */
+export function isOrganizationDisabledText(text) {
+  const blob = typeof text === 'string' ? text : String(text?.message || text?.error || '')
+  if (!blob) return false
+  return ORGANIZATION_DISABLED_PATTERNS.some((pattern) => pattern.test(blob))
+}
+
+/** A usage-probe result carries the org refusal: park it like the runtime does (400/401/403). */
+export function isOrganizationDisabledUsageResult(result = {}) {
+  if (result?.ok === true || result?.usage_scope_missing) return false
+  const status = Number(result?.usage_status || result?.status || 0)
+  if (status !== 400 && status !== 401 && status !== 403) return false
+  const text = result?.usage_error || result?.error || result?.fable?.error || result?.message || ''
+  return isOrganizationDisabledText(text)
+}
 
 function bodyMessage(body) {
   if (typeof body === 'string') return body
@@ -177,6 +219,13 @@ function refusalCodes(result, code, workerCode) {
   return [code, workerCode, result?.body?.error?.upstream_code, result?.code, result?.error_code]
 }
 
+const PROXY_EDGE_403_RE = /<html|<!doctype|cloudflare|cf-ray|just a moment|proxy/i
+
+/** True when a 403 payload looks like an HTML, Cloudflare, or proxy-edge block. */
+export function isProxyEdge403Text(text) {
+  return PROXY_EDGE_403_RE.test(String(text || ''))
+}
+
 /**
  * First wrap hop after idle often streams a local/stale 401
  * (`request_id:null` or `upstream_stream_incomplete`) because the CLI
@@ -189,9 +238,8 @@ export function isUnconfirmedAuthFailure(result = {}) {
   const hay = `${code} ${message} ${workerCode}`
   const authish =
     Number(result.status) === 401 ||
-    /token has been revoked|oauth_revoked|invalid_grant|authentication_error|needs_refresh|credential needs refresh|no credential|credential_required/i.test(
-      hay,
-    )
+    isGrantRevokedText(hay) ||
+    /authentication_error|needs_refresh|credential needs refresh|no credential|credential_required/i.test(hay)
   if (!authish) return false
   if (result.terminalState === 'incomplete' || /upstream_stream_incomplete/i.test(hay)) return true
   if (/"request_id"\s*:\s*null/.test(message)) return true
@@ -310,8 +358,9 @@ export function clampOauth401CooldownMs(ms) {
   return Math.min(MAX_OAUTH_401_COOLDOWN_MS, Math.max(5_000, n))
 }
 
-const GRANT_DEAD = /token has been revoked|oauth_revoked|invalid_grant/i
-
+// OpenAI/codex revocations come as `error.code = "token_revoked"` with the message
+// "Encountered invalidated oauth token for user" — same grant death as Anthropic's
+// "token has been revoked", just spelled differently.
 function classifyOAuth401(hasRefresh, hay) {
   if (hasRefresh === false) {
     return {
@@ -322,7 +371,7 @@ function classifyOAuth401(hasRefresh, hay) {
       retrySameAccount: false,
     }
   }
-  if (GRANT_DEAD.test(String(hay || ''))) {
+  if (isGrantRevokedText(hay)) {
     return {
       scope: 'account',
       action: 'continue-and-cooldown',
@@ -361,6 +410,9 @@ function classifyUpstreamResultRaw(
     oauth401CooldownMs = DEFAULT_OAUTH_401_COOLDOWN_MS,
     credentialGeneration = null,
     priorAuth401Generation = null,
+    repaired = false,
+    signatureRepair = false,
+    disableRequestRepair = false,
     usage = null,
   } = {},
 ) {
@@ -374,6 +426,15 @@ function classifyUpstreamResultRaw(
     }
   }
   if (result.cragPolicyBlock === true && !result.committed) {
+    if (result.cragCacheControlBlocked === true && !repaired && !disableRequestRepair) {
+      return {
+        scope: 'request',
+        action: 'repair-and-retry',
+        reason: 'cache_control_repairable',
+        cooldownUntil: null,
+        retrySameAccount: true,
+      }
+    }
     return {
       scope: 'request',
       action: 'stop',
@@ -435,11 +496,24 @@ function classifyUpstreamResultRaw(
   const message = bodyMessage(result.body)
   const code = bodyCode(result.body)
   const workerCode = resultErrorCode(result)
+  const licenseCode = extractCragLicenseCode(result.body)
   const reset = resetFromHeaders(result.headers, now)
 
   const hay = `${code} ${message} ${workerCode}`
-  if (code === 'license_crag_host_over_quota' && result.upstreamExecutions === 0 && !result.committed) {
+  // Both are host-capacity answers given before any upstream execution. usage_unverified is the
+  // transient one (an entitlement republish or a slot sync racing this admission), so stopping the
+  // whole request on it turned a sub-second window into a client-visible 403. Another slot answers.
+  if (
+    (code === 'license_crag_host_over_quota' || code === 'license_crag_host_usage_unverified') &&
+    result.upstreamExecutions === 0 &&
+    !result.committed
+  ) {
     return continueWithoutCooldown({ scope: 'worker', reason: code, retrySameAccount: false })
+  }
+  // After one resync+backoff retry on a single slot still answers license_invalid before commit,
+  // try another healthy slot without cooling down the account; a second slot stops immediately.
+  if (licenseCode === 'license_invalid' && result.license_retried === true && !result.committed) {
+    return continueWithoutCooldown({ scope: 'worker', reason: 'license_invalid', retrySameAccount: false })
   }
   if (/Claude native launch failed/i.test(message)) {
     return {
@@ -453,6 +527,7 @@ function classifyUpstreamResultRaw(
     }
   }
   if (
+    licenseCode ||
     [code, workerCode].some((value) =>
       /^license_(required|expired|not_yet_valid|invalid|binding_mismatch|unconfigured|crag_host_over_quota|crag_host_usage_unverified)$/.test(
         value,
@@ -462,7 +537,7 @@ function classifyUpstreamResultRaw(
     return {
       scope: 'request',
       action: 'stop',
-      reason: code || workerCode,
+      reason: licenseCode || code || workerCode,
       cooldownUntil: null,
       retrySameAccount: false,
     }
@@ -482,7 +557,7 @@ function classifyUpstreamResultRaw(
   // Claude Code wraps an AUP refusal as "API Error" and the kernel often
   // surfaces it as HTTP 400. That is the prompt, not a repairable request
   // and not an account failure: stop, do not hop again, cache forever.
-  if (isUnanswerablePromptMessage(message) || isUnanswerablePromptMessage(hay)) {
+  if (isUsagePolicyErrorMessage(message) || isUsagePolicyErrorMessage(hay)) {
     return cacheRefusal('usage_policy_refusal')
   }
   if (refusalCodes(result, code, workerCode).some(isContentPolicyErrorCode)) {
@@ -491,10 +566,7 @@ function classifyUpstreamResultRaw(
   // The org refuses this seat. Not a token death and not a timed cooldown:
   // pause the slot until an operator resumes it, and give the request to
   // another unit instead of returning the 403.
-  if (
-    (status === 400 || status === 401 || status === 403) &&
-    ORGANIZATION_DISABLED_PATTERNS.some((pattern) => pattern.test(message))
-  ) {
+  if ((status === 400 || status === 401 || status === 403) && isOrganizationDisabledText(message)) {
     return {
       scope: 'account',
       action: result.committed ? 'stop' : 'continue',
@@ -502,10 +574,11 @@ function classifyUpstreamResultRaw(
       cooldownUntil: null,
       retrySameAccount: false,
       pauseSchedule: true,
+      ...(status === 400 || status === 403 ? { circuit: true } : {}),
       detail: { status, message: message.slice(0, 500) },
     }
   }
-  if (/token has been revoked|oauth_revoked|invalid_grant|authentication_error/i.test(hay) || status === 401) {
+  if (isGrantRevokedText(hay) || /authentication_error/i.test(hay) || status === 401) {
     if (isUnconfirmedAuthFailure(result)) {
       return {
         scope: 'account',
@@ -534,6 +607,7 @@ function classifyUpstreamResultRaw(
       reason: 'credential_refresh_failed',
       cooldownUntil: now + CREDENTIAL_ENSURE_COOLDOWN_MS,
       retrySameAccount: false,
+      circuit: true,
     }
   }
   // Plan limit arrives as 429, as a kernel 502 provider_error, or (pre-restore)
@@ -578,6 +652,13 @@ function classifyUpstreamResultRaw(
       retrySameAccount: true,
     })
   }
+  if (code === 'crag_prompt_replace_empty_unsupported' || workerCode === 'crag_prompt_replace_empty_unsupported') {
+    return continueWithoutCooldown({
+      scope: 'worker',
+      reason: 'crag_prompt_replace_empty_unsupported',
+      retrySameAccount: false,
+    })
+  }
   if (result.transportError || status === 0) {
     if (isProxyFailure(workerCode, message)) return proxyTransportFailure(now)
     return continueWithoutCooldown({
@@ -591,12 +672,13 @@ function classifyUpstreamResultRaw(
     return { scope: 'request', action: 'stop', reason: 'invalid_request', cooldownUntil: null }
   if (status === 401) return classifyOAuth401(hasRefresh, hay)
   if (status === 403) {
-    if (/<html|cloudflare|proxy/i.test(message)) {
+    if (isProxyEdge403Text(message)) {
       return {
         scope: 'proxy',
         action: 'continue-and-cooldown',
         reason: 'proxy_or_edge_forbidden',
         cooldownUntil: now + 60_000,
+        circuit: true,
       }
     }
     if (isFableModel(model)) {
@@ -607,6 +689,7 @@ function classifyUpstreamResultRaw(
         cooldownUntil: null,
         retrySameAccount: false,
         mark_tier: 'pro',
+        circuit: true,
       }
     }
     return {
@@ -614,6 +697,7 @@ function classifyUpstreamResultRaw(
       action: 'continue-and-cooldown',
       reason: 'permission_denied',
       cooldownUntil: now + clampOauth401CooldownMs(oauth401CooldownMs),
+      circuit: true,
     }
   }
   if (status === 429) {
@@ -715,18 +799,42 @@ function classifyUpstreamResultRaw(
     }
   }
   if (status === 408 || status === 502 || status === 503 || status === 504 || status >= 500) {
-    if (workerCode === 'slot_busy' || /no free slot|slot_busy/i.test(hay)) {
-      return continueWithoutCooldown({
-        scope: 'worker',
-        reason: 'slot_busy',
-        retrySameAccount: false,
-      })
-    }
     const providerMessage = String(result?.providerResult?.error?.message || '')
     const combinedMessage = providerMessage ? `${message} ${providerMessage}`.trim() : message
     const combinedHay = providerMessage
       ? `${hay} ${result?.providerResult?.error?.type || ''} ${result?.providerResult?.error?.code || ''} ${providerMessage}`
       : hay
+    const sub503 = classify503Subcategory({
+      status,
+      body: result?.body,
+      providerResult: result?.providerResult,
+      code: workerCode,
+      upstreamType: result?.body?.error?.type || result?.providerResult?.error?.type,
+      message: combinedMessage,
+    })
+    if (sub503?.source === 'local_slot_storage') {
+      return {
+        scope: 'worker',
+        action: 'continue',
+        reason: sub503.subCategory,
+        cooldownUntil: null,
+        retrySameAccount: false,
+        circuit: true,
+      }
+    }
+    if (
+      sub503?.subCategory === ErrorCode.RUNTIME_QUEUE_FULL ||
+      sub503?.subCategory === ErrorCode.RUNTIME_QUEUE_TIMEOUT ||
+      sub503?.subCategory === ErrorCode.SLOT_BUSY ||
+      workerCode === 'slot_busy' ||
+      /no free slot|slot_busy/i.test(hay)
+    ) {
+      return continueWithoutCooldown({
+        scope: 'worker',
+        reason: sub503?.subCategory || 'slot_busy',
+        retrySameAccount: false,
+      })
+    }
     // The VM's native Claude process died before answering (cgroup OOM or pids
     // limit, crash). The account is fine: try another unit, open no circuit.
     if (isNativeProcessExit(workerCode, combinedHay) || result?.providerResult?.error?.type === 'process_error') {
@@ -804,3 +912,73 @@ export function normalizeModelKey(model) {
     .toLowerCase()
 }
 
+function placeholderContent(role) {
+  return [
+    {
+      type: 'text',
+      text: role === 'assistant' ? '(assistant content removed)' : '(content removed)',
+    },
+  ]
+}
+
+function rectifyMessageContent(content, role) {
+  if (!Array.isArray(content)) return content
+  const next = []
+  for (const block of content) {
+    if (!block || typeof block !== 'object') {
+      next.push(block)
+      continue
+    }
+    if (block.type === 'text' && !String(block.text || '').trim()) continue
+    if (block.type === 'thinking') {
+      const text = String(block.thinking || '').trim()
+      if (text) next.push({ type: 'text', text })
+      continue
+    }
+    if (block.type === 'redacted_thinking') continue
+    if (block.type === 'tool_result' && Array.isArray(block.content)) {
+      next.push({ ...block, content: rectifyMessageContent(block.content, role) })
+      continue
+    }
+    next.push(block)
+  }
+  return next.length ? next : placeholderContent(role)
+}
+
+/** Convert every thinking block to text and disable top-level thinking before retrying. */
+export function repairAnthropicRequest(body = {}, policy = {}) {
+  if (policy.action !== 'repair-and-retry') return body
+  const reason = String(policy.reason || '')
+  if (reason === 'prefill_repairable' || reason === 'tool_pair_repairable' || reason === 'schema_repairable') {
+    return rectifyUnofficialRequestForRetry(body)
+  }
+  if (reason === 'search_repairable') {
+    return flattenSearchResultHistory(body)
+  }
+  if (reason === 'cache_control_repairable') {
+    return removeCacheControlFields(body)
+  }
+  if (reason === 'thinking_repairable') {
+    const next = structuredClone(body)
+    normalizeThinkingForModel(next)
+    return next
+  }
+  // Sampling is owned by the outbound assembly, which rebuilds from caller input
+  // after this repair runs; `dropSampling` there strips the fields. Removing them
+  // here would only be refilled, and falling through would drop thinking as well.
+  if (reason === 'sampling_repairable') return body
+  const out = structuredClone(body)
+  if (out.thinking) delete out.thinking
+  if (Array.isArray(out.context_management?.edits)) {
+    const edits = out.context_management.edits.filter((edit) => edit?.type !== 'clear_thinking_20251015')
+    if (edits.length) out.context_management.edits = edits
+    else delete out.context_management.edits
+  }
+  if (Array.isArray(out.messages)) {
+    out.messages = out.messages.map((message) => {
+      if (!Array.isArray(message?.content)) return message
+      return { ...message, content: rectifyMessageContent(message.content, message.role) }
+    })
+  }
+  return out
+}
