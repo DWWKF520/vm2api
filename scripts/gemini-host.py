@@ -31,7 +31,7 @@ import termios
 import threading
 import time
 from datetime import datetime, timezone
-from urllib.parse import parse_qs, urlsplit, urlunsplit
+from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
 
 _SCRIPT_DIR = Path(__file__).resolve().parent
 if str(_SCRIPT_DIR) not in sys.path:
@@ -127,6 +127,24 @@ SCHEDULING_STRATEGIES = frozenset({"balanced", "fill", "round_robin"})
 AUTH_TTL = 300
 AUTH_MIN_SETTLE_SECONDS = 3.0
 AUTH_SETTLE_SECONDS = 6.0
+# Antigravity's own sign-in request, read off `agy --mode plan`: same client,
+# same scope list (openid last), same redirect. A code minted for a different
+# scope set will not authorize Code Assist.
+ANTIGRAVITY_OAUTH_REDIRECT = "https://antigravity.google/oauth-callback"
+DIRECT_LOGIN_CLIENT_ID = (
+    "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com"
+)
+DIRECT_LOGIN_SCOPE = " ".join(
+    (
+        "https://www.googleapis.com/auth/cloud-platform",
+        "https://www.googleapis.com/auth/userinfo.email",
+        "https://www.googleapis.com/auth/userinfo.profile",
+        "https://www.googleapis.com/auth/cclog",
+        "https://www.googleapis.com/auth/experimentsandconfigs",
+        "https://www.googleapis.com/auth/aicode",
+        "openid",
+    )
+)
 TERMINAL_TTL = 300
 TERMINAL_READ = 16384
 TERMINAL_INPUT = 1024
@@ -6177,6 +6195,94 @@ class Login(Agy):
         return False
 
 
+class DirectLogin:
+    """Google OAuth for Antigravity without driving the agy TUI.
+
+    `Login` reads the sign-in URL out of agy's terminal and pipes the code back
+    into it, which needs the interactive CLI and (for inference) the closed
+    payload. This path speaks the same PKCE flow agy uses -- same client, same
+    scope list, same redirect -- but talks to oauth2.googleapis.com directly, so
+    an environment can be authorized on a host that has no payload installed.
+
+    It deliberately implements only the interface `HOST.pending` consumes:
+    attempt/deadline/sent/state/proxy_url/egress_options plus
+    challenge()/submit()/finished()/close().
+    """
+
+    def __init__(self, host, environment, proxy_url, *, egress_options=None):
+        self.host = host
+        self.environment = environment
+        self.attempt = secrets.token_hex(16)
+        self.deadline = time.monotonic() + AUTH_TTL
+        self.sent = False
+        self.proxy_url = proxy_url
+        self.egress_options = normalize_egress_options(egress_options)
+        self.state = secrets.token_urlsafe(24)
+        self.verifier = secrets.token_urlsafe(64)[:96]
+        self._token_doc = None
+        self._error = None
+
+    def _challenge(self):
+        digest = hashlib.sha256(self.verifier.encode("ascii")).digest()
+        return base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
+
+    def challenge(self):
+        query = [
+            ("access_type", "offline"),
+            ("client_id", DIRECT_LOGIN_CLIENT_ID),
+            ("code_challenge", self._challenge()),
+            ("code_challenge_method", "S256"),
+            ("prompt", "consent"),
+            ("redirect_uri", ANTIGRAVITY_OAUTH_REDIRECT),
+            ("response_type", "code"),
+            ("scope", DIRECT_LOGIN_SCOPE),
+            ("state", self.state),
+        ]
+        return {
+            "attempt_id": self.attempt,
+            "url": "https://accounts.google.com/o/oauth2/auth?"
+            + urlencode(query),
+        }
+
+    def submit(self, code, state, proxy_url):
+        if self.sent:
+            raise Failure(409)
+        if not isinstance(proxy_url, str) or not secrets.compare_digest(
+            self.proxy_url, proxy_url
+        ):
+            raise Failure(409)
+        # agy hands back a bare code; the panel may also pass the full callback
+        # URL, whose state must match ours before we spend the code.
+        if isinstance(state, str) and state and not secrets.compare_digest(self.state, state):
+            raise Failure(409)
+        self.sent = True
+        outcome = self.host.exchange_authorization_code(
+            proxy_url,
+            code,
+            self.verifier,
+            egress_options=self.egress_options,
+        )
+        if outcome.get("state") == "ok":
+            self._token_doc = outcome.get("token_doc")
+            return
+        self._error = outcome.get("error") or "authorization_failed"
+        raise Failure(401 if outcome.get("state") == "reauth_required" else 503)
+
+    def finished(self):
+        return self._token_doc is not None
+
+    def close(self, preserve=False):
+        self._token_doc = None
+
+    @property
+    def token_doc(self):
+        return self._token_doc
+
+    @property
+    def error_code(self):
+        return self._error
+
+
 class Display:
     def __init__(self):
         self.decode = codecs.getincrementaldecoder("utf-8")("ignore")
@@ -7476,6 +7582,42 @@ class Host:
             print("Gemini OAuth could not read IPv4 forwarding state", file=sys.stderr)
             return "gemini_ipv4_forwarding_unavailable"
         return self.probe_sandbox()
+
+    def exchange_authorization_code(self, proxy_url, code, code_verifier, *, egress_options=None):
+        """Redeem an Antigravity PKCE authorization code outside the agy TUI.
+
+        The account helper does the HTTP so the code never touches this process's
+        argv or environment; only the resulting token document comes back.
+        """
+        uid = self.uid_base + (len(getattr(self, "environments", {})) % MAX_NETNS_SLOTS)
+        oauth_clients = _resolve_host_oauth_clients(
+            agy_path=self.payload / "agy" if (self.payload / "agy").is_file() else None
+        )
+        payload = {
+            "proxy_url": proxy_url,
+            "code": code,
+            "code_verifier": code_verifier,
+            "oauth_client_key": "consumer",
+        }
+        if oauth_clients:
+            payload["oauth_clients"] = oauth_clients
+        try:
+            completed = subprocess.run(
+                account_command(uid, "oauth-exchange"),
+                input=json.dumps(payload).encode(),
+                check=True,
+                timeout=45,
+                capture_output=True,
+                env=SYSTEM_ENV,
+            )
+            result = json.loads(completed.stdout)
+        except subprocess.TimeoutExpired:
+            return {"state": "error", "error": "gemini_authorization_timeout"}
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return {"state": "error", "error": "gemini_host_unavailable"}
+        if not isinstance(result, dict):
+            return {"state": "error", "error": "gemini_host_protocol_error"}
+        return result
 
     def ensure_oauth_runtime(self, *, refresh_on_failure=False):
         self.ensure_payload()
@@ -9957,6 +10099,9 @@ class Host:
                 imported = env.pop("oauth_imported", False)
                 completed_proxy_url = login.proxy_url
                 completed_egress_opts = getattr(login, "egress_options", None)
+                direct_token_doc = (
+                    login.token_doc if isinstance(login, DirectLogin) else None
+                )
                 login.close(preserve=True)
                 install_id = env_installation_id(env)
                 if install_id:
@@ -9970,7 +10115,22 @@ class Host:
                         )
                     except OSError as err:
                         raise Failure(503) from err
-                env.update(auth_state="authorized", profile=login.attempt)
+                if direct_token_doc is not None:
+                    # No agy profile exists on this path, so materialize the same
+                    # layout the import path writes and let the normal account
+                    # probe discover models/quota from it. The token document is
+                    # complete (access + refresh), so this environment is not
+                    # marked oauth_imported and can be provisioned like any other
+                    # refresh-token import.
+                    env["profile"] = self._write_imported_profile(
+                        self.directory / identifier,
+                        self.env_uid(env),
+                        direct_token_doc,
+                        installation_id=install_id,
+                    )
+                else:
+                    env["profile"] = login.attempt
+                env.update(auth_state="authorized")
                 self.touch_environment(env)
                 getattr(self, "_periodic_check_error_streaks", {}).pop(identifier, None)
                 env.pop("account", None)
@@ -9981,7 +10141,7 @@ class Host:
                         missing_ok=True
                     )
                 del self.pending[identifier]
-                if old_profile:
+                if old_profile and old_profile != env.get("profile"):
                     shutil.rmtree(self.directory / identifier / old_profile)
                 self._remember_runtime_proxy(env, login.proxy_url, completed_egress_opts)
             except Failure:
@@ -11615,19 +11775,39 @@ class Host:
         if operation == "authorize":
             if identifier in self.terminals or self.running(identifier):
                 raise Failure(409, "gemini_terminal_conflict")
-            self.ensure_oauth_runtime()
             self.cancel(identifier)
             self.stop_run(identifier)
             self.stop_native_session(identifier)
+            # Without a usable payload there is no agy to drive, so sign in over
+            # plain PKCE instead: the environment becomes authorized and readable,
+            # and inference stays off until a payload unlocks the native path.
+            # `awaiting_redemption` counts as unusable -- the loader's own
+            # ensure_payload rejects it -- which is exactly the state a fresh
+            # install sits in before a CRAG voucher is redeemed.
+            # A host that has not resolved its payload state at all keeps the agy
+            # path, whose failure classification is the established behaviour.
+            payload_state = getattr(self, "payload_state", None)
+            direct = payload_state is not None and payload_state != "installed"
+            if not direct:
+                self.ensure_oauth_runtime()
             env["auth_state"] = "authorizing"
             self.touch_environment(env)
             self.save()
             try:
-                login = Login(
-                    self,
-                    env,
-                    proxy_url,
-                    **({"egress_options": egress_opts} if egress_opts else {}),
+                login = (
+                    DirectLogin(
+                        self,
+                        env,
+                        proxy_url,
+                        **({"egress_options": egress_opts} if egress_opts else {}),
+                    )
+                    if direct
+                    else Login(
+                        self,
+                        env,
+                        proxy_url,
+                        **({"egress_options": egress_opts} if egress_opts else {}),
+                    )
                 )
                 self.pending[identifier] = login
                 return login.challenge()
@@ -11671,8 +11851,11 @@ class Host:
                 )
                 raise Failure(503, code, stage=stage) from error
         if operation == "complete":
-            self.ensure_payload(legacy_install=False)
             login = self.pending.get(identifier)
+            # The agy path needs its payload to finish the CLI's post-login
+            # sequence; DirectLogin has already redeemed the code itself.
+            if not isinstance(login, DirectLogin):
+                self.ensure_payload(legacy_install=False)
             code = body.get("code")
             state = body.get("state")
             if (

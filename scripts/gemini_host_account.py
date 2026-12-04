@@ -15,6 +15,12 @@ from urllib.parse import urlencode
 MODEL = re.compile(r"[a-z0-9][a-z0-9._-]{0,99}\Z")
 ACCESS_TOKEN_RE = re.compile(r"[A-Za-z0-9._~+/-]{1,4096}={0,2}\Z")
 REFRESH_TOKEN_RE = re.compile(r"1//[0-9A-Za-z._~+/-]{6,2048}\Z")
+# Authorization codes and PKCE verifiers are opaque to us; only bound them.
+AUTH_CODE_RE = re.compile(r"[A-Za-z0-9._~/-]{1,2048}\Z")
+CODE_VERIFIER_RE = re.compile(r"[A-Za-z0-9._~-]{43,128}\Z")
+# agy itself signs in through this loopback-free redirect; the browser only
+# shows the code, which the operator pastes back.
+ANTIGRAVITY_OAUTH_REDIRECT = "https://antigravity.google/oauth-callback"
 GOOGLE_OAUTH_TOKEN_URL = "https://oauth2.googleapis.com/token"
 GOOGLE_WIF_TOKEN_URL = "https://sts.googleapis.com/v1/oauthtoken"
 OAUTH_CLIENT_ENV_KEYS = (
@@ -612,6 +618,120 @@ def refresh_oauth_token(
             out["error_message"] = last_message
         return out
     out = {"state": "error", "error": last_error or "refresh_transport_error"}
+    if last_message:
+        out["error_message"] = last_message
+    return out
+
+
+def exchange_oauth_authorization_code(
+    proxy_url,
+    code,
+    code_verifier,
+    *,
+    oauth_clients=None,
+    oauth_client_key="consumer",
+    redirect_uri=ANTIGRAVITY_OAUTH_REDIRECT,
+):
+    """Redeem an authorization code for tokens with PKCE.
+
+    Runs the same per-client retry ladder as the refresh path: Antigravity ships
+    several OAuth clients and only the one that minted the code can redeem it.
+    """
+    if not isinstance(code, str) or not AUTH_CODE_RE.fullmatch(code):
+        return {"state": "error", "error": "invalid_authorization_code"}
+    if not isinstance(code_verifier, str) or not CODE_VERIFIER_RE.fullmatch(code_verifier):
+        return {"state": "error", "error": "invalid_code_verifier"}
+    configured = _resolve_oauth_clients(oauth_clients)
+    if not configured:
+        return {"state": "error", "error": "oauth_client_not_configured"}
+    order = _oauth_client_order(oauth_client_key=oauth_client_key)
+    seen_ids = set()
+    clients = []
+    for name in order:
+        entry = configured.get(name)
+        if not entry:
+            continue
+        if entry[1] in seen_ids:
+            continue
+        seen_ids.add(entry[1])
+        clients.append((name, *entry))
+    if not clients:
+        return {"state": "error", "error": "oauth_client_not_configured"}
+
+    last_error = None
+    last_message = None
+    last_status = 0
+    for idx, (client_key_name, token_url, client_id, client_secret, resolved_method) in enumerate(clients):
+        form = {
+            "client_id": client_id,
+            "grant_type": "authorization_code",
+            "code": code,
+            "code_verifier": code_verifier,
+            "redirect_uri": redirect_uri,
+        }
+        if client_secret:
+            form["client_secret"] = client_secret
+        status, data = post_form_json(proxy_url, token_url, form, timeout=15)
+        last_status = status
+        if status == 200:
+            access_token = data.get("access_token")
+            if not isinstance(access_token, str) or not ACCESS_TOKEN_RE.fullmatch(access_token):
+                return {"state": "error", "error": "invalid_access_token"}
+            raw_expires = data.get("expires_in")
+            try:
+                expires_in = int(raw_expires) if raw_expires is not None else 3600
+            except (TypeError, ValueError):
+                expires_in = 3600
+            if expires_in <= 0 or expires_in > 31536000:
+                expires_in = 3600
+            expiry_iso = datetime.fromtimestamp(
+                int(time.time()) + expires_in, timezone.utc
+            ).strftime("%Y-%m-%dT%H:%M:%SZ")
+            refresh_token = data.get("refresh_token")
+            token_type = data.get("token_type")
+            if not isinstance(token_type, str) or not token_type.strip():
+                token_type = "Bearer"
+            token_doc = {
+                "token": {
+                    "access_token": access_token,
+                    "token_type": token_type,
+                    "expiry": expiry_iso,
+                },
+                "auth_method": resolved_method,
+                "oauth_client_id": client_id,
+                "oauth_client_key": client_key_name,
+            }
+            # Google only returns a refresh_token on the first consent; keep the
+            # key out entirely when absent so a later refresh cannot read null.
+            if isinstance(refresh_token, str) and REFRESH_TOKEN_RE.fullmatch(refresh_token):
+                token_doc["token"]["refresh_token"] = refresh_token
+            id_token_email = _email_from_id_token(data.get("id_token"))
+            if id_token_email:
+                token_doc["id_token_email"] = id_token_email
+                token_doc["principal_email"] = id_token_email
+            return {"state": "ok", "token_doc": token_doc}
+
+        err_code = data.get("error") if isinstance(data.get("error"), str) else ""
+        last_error = err_code
+        last_message = _sanitize_error_message(
+            data.get("error_description") or data.get("_transport_error")
+        )
+        # Only a client mismatch is worth retrying with the next registered app;
+        # invalid_grant means the code itself is dead.
+        if (
+            idx + 1 < len(clients)
+            and status in (400, 401)
+            and err_code in ("unauthorized_client", "invalid_client")
+        ):
+            continue
+        break
+
+    if last_status in (400, 401, 403):
+        out = {"state": "reauth_required", "error": last_error or "code_rejected"}
+        if last_message:
+            out["error_message"] = last_message
+        return out
+    out = {"state": "error", "error": last_error or "code_exchange_transport_error"}
     if last_message:
         out["error_message"] = last_message
     return out
@@ -1775,6 +1895,24 @@ if __name__ == "__main__":
             sys.argv[2],
             oauth_clients=request.get("oauth_clients"),
         )
+    elif sys.argv[1] == "oauth-exchange":
+        exchanged = exchange_oauth_authorization_code(
+            request["proxy_url"],
+            request.get("code"),
+            request.get("code_verifier"),
+            oauth_clients=request.get("oauth_clients"),
+            oauth_client_key=request.get("oauth_client_key") or "consumer",
+        )
+        if exchanged.get("state") == "ok" and isinstance(exchanged.get("token_doc"), dict):
+            result = checked("ok", token_doc=exchanged["token_doc"])
+        else:
+            result = checked(
+                exchanged.get("state") or "error",
+                error_code=exchanged.get("error"),
+                error_message=exchanged.get("error_message"),
+            )
+            if exchanged.get("state") == "reauth_required":
+                result["http_status"] = 401
     elif sys.argv[1] == "oauth-models":
         oauth_meta = request.get("oauth_token")
         project_hint = (

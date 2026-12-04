@@ -44,3 +44,15 @@ test('Gemini host UMask=0077 self-heal, OAuth multi-client RT import, direct pul
     timeout: 12_000,
   })
 })
+
+// Antigravity sign-in without driving the agy TUI: same PKCE request agy sends,
+// state/proxy guards, and the code-for-token ladder across registered clients.
+test('direct Antigravity OAuth builds agy\u2019s sign-in request and exchanges the code safely', {
+  timeout: 15_000,
+}, () => {
+  execFileSync('python3', ['-B', path.join(root, 'test/unit/gemini-direct-login.py')], {
+    cwd: root,
+    stdio: 'pipe',
+    timeout: 12_000,
+  })
+})
