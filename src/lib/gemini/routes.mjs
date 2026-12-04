@@ -338,6 +338,18 @@ const HOST_ERRORS = {
     503,
     'Gemini 宿主服务在线，但 Google 授权流程未能启动，请检查宿主服务日志与绑定代理的出口连通性',
   ],
+  gemini_authorization_rejected: [
+    401,
+    'Google 拒绝了这个授权码：它可能已过期、已被使用，或来自另一次授权。请重新发起授权并用最新的链接。',
+  ],
+  gemini_authorization_transport_error: [
+    502,
+    '换取授权令牌时无法连通 Google，请检查绑定代理的出口连通性后重试',
+  ],
+  gemini_oauth_client_not_configured: [
+    409,
+    '宿主未配置 Antigravity 的 OAuth 客户端凭证：没有安装内核时需要由部署方提供，请联系管理员',
+  ],
   gemini_native_bridge_timeout: [503, 'CRAGGemini TUI 未能在时限内连接 native worker'],
   gemini_account_read_failed: [502, '无法通过所选代理读取 Google 账号数据'],
   gemini_api_key_rejected: [400, 'Google 未接受该 Gemini API Key，请检查密钥和项目权限'],

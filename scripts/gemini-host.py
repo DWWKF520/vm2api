@@ -6272,7 +6272,20 @@ class DirectLogin:
             self._token_doc = outcome.get("token_doc")
             return
         self._error = outcome.get("error") or "authorization_failed"
-        raise Failure(401 if outcome.get("state") == "reauth_required" else 503)
+        # Surface why the exchange failed: `invalid_grant` means the code itself
+        # is dead or already used, `oauth_client_not_configured` means this host
+        # cannot redeem anything, and a transport error is neither of those. A
+        # single generic code left the operator guessing. The upstream reason
+        # goes in the message because `reason` only accepts a fixed vocabulary.
+        upstream = outcome.get("error_message")
+        detail = f"upstream={self._error}" + (f": {upstream}" if isinstance(upstream, str) else "")
+        if outcome.get("state") == "reauth_required" or self._error == "invalid_grant":
+            raise Failure(401, "gemini_authorization_rejected", message=detail)
+        if self._error == "oauth_client_not_configured":
+            raise Failure(409, "gemini_oauth_client_not_configured", message=detail)
+        if "transport" in self._error:
+            raise Failure(502, "gemini_authorization_transport_error", message=detail)
+        raise Failure(503, "gemini_authorization_unavailable", message=detail)
 
     def finished(self):
         return self._token_doc is not None
