@@ -262,4 +262,90 @@ finally:
 assert result["state"] == "ok", result
 assert "refresh_token" not in result["token_doc"]["token"], result["token_doc"]["token"]
 
+# --- 4. Code Assist envelope and the payload gate ---------------------------
+
+# The envelope mirrors the official Antigravity client: five fields, the plain
+# Gemini body nested under `request`, and requestType only when tools are in play.
+plain = {"contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+         "generationConfig": {"maxOutputTokens": 16}}
+envelope = account.wrap_craggemini_request(
+    plain,
+    project_id="aicode-consumers",
+    model="gemini-3-pro",
+    user_agent=account.ANTIGRAVITY_USER_AGENT,
+    request_id="agent/abc/1790410048596/deadbeef/1",
+)
+assert envelope == {
+    "project": "aicode-consumers",
+    "requestId": "agent/abc/1790410048596/deadbeef/1",
+    "request": plain,
+    "model": "gemini-3-pro",
+    "userAgent": account.ANTIGRAVITY_USER_AGENT,
+}, envelope
+assert "requestType" not in envelope, "tool-free turns are not agent requests"
+
+with_tools = {
+    "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+    "tools": [{"functionDeclarations": [{"name": "f"}]}],
+}
+assert account.wrap_craggemini_request(
+    with_tools,
+    project_id="p",
+    model="m",
+    user_agent="ua",
+    request_id="agent/a/1790410048596/b/1",
+)["requestType"] == "agent"
+
+# A caller that already sent an envelope must not get it double-wrapped.
+already = {"request": plain, "model": "ignored"}
+assert account.wrap_craggemini_request(
+    already, project_id="p", model="m", user_agent="ua", request_id="agent/a/1790048596/b/1"
+)["request"] is plain
+
+# The official requestId shape is enforced; a caller cannot smuggle anything else.
+for bad in ("nope", "agent/x/123/b/1", "agent/x/1790410048596/b", "../etc/passwd"):
+    assert not account.OFFICIAL_REQUEST_ID_RE.fullmatch(bad), bad
+assert account.OFFICIAL_REQUEST_ID_RE.fullmatch("agent/abc/1790410048596/deadbeef/14")
+
+
+# --- 5. Host-side payload gate --------------------------------------------
+
+
+class Gate:
+    """Minimal stand-in for Host: only the payload decision under test."""
+
+    def __init__(self, payload_state, egress=None, runtime_issue=None):
+        self.payload_state = payload_state
+        self.egress = egress
+        self._runtime_issue = runtime_issue
+        self.ensure_payload_calls = 0
+
+    _direct_oauth = host.Host._direct_oauth
+
+    def ensure_payload(self, **_kw):
+        self.ensure_payload_calls += 1
+
+    def oauth_runtime_issue(self):
+        return self._runtime_issue
+
+
+OAUTH_ENV = {"id": "gemini-x", "slot": 0, "auth_method": "oauth",
+             "auth_state": "authorized", "profile": "p1"}
+APIKEY_ENV = {"id": "gemini-y", "slot": 1, "auth_method": "api_key",
+              "auth_state": "authorized"}
+
+# No payload any more: the direct paths must skip ensure_payload, the agy path
+# must still hit it.
+assert Gate("not_configured")._direct_oauth(OAUTH_ENV) is True
+assert Gate("awaiting_redemption")._direct_oauth(OAUTH_ENV) is True
+assert Gate("installed")._direct_oauth(OAUTH_ENV) is False
+assert Gate(None)._direct_oauth(OAUTH_ENV) is False, "unresolved state keeps agy behaviour"
+assert Gate("not_configured")._direct_oauth(APIKEY_ENV) is False, "api_key is not oauth"
+assert Gate("not_configured")._direct_oauth({**OAUTH_ENV, "oauth_imported": True}) is False, (
+    "imported tokens have no refresh and cannot serve inference"
+)
+
+# install_on_create is likewise "no usable payload".
+assert Gate("install_on_create")._direct_oauth(OAUTH_ENV) is True
+
 print(json.dumps({"ok": True, "cases": "direct-login"}))

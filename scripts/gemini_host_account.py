@@ -7,6 +7,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from urllib.parse import urlencode
@@ -1879,6 +1880,211 @@ def api_key_stream(request):
             writer.join(timeout=1)
 
 
+CODE_ASSIST_ENDPOINTS = (CODE_ASSIST_DAILY, CODE_ASSIST)
+OFFICIAL_REQUEST_ID_RE = re.compile(r"agent/[A-Za-z0-9-]{1,64}/[0-9]{13}/[A-Za-z0-9-]{1,64}/[0-9]{1,10}\Z")
+# Packages the request the way Antigravity's own client does: a five-field
+# envelope around the plain Gemini body. `x-goog-user-project` is deliberately
+# not set here -- consumer accounts answer 403 when it accompanies a content
+# request, so it belongs only on project-scoped calls.
+def wrap_craggemini_request(body, *, project_id, model, user_agent, request_id):
+    if not isinstance(body, dict):
+        return None
+    inner = body.get("request") if isinstance(body.get("request"), dict) else body
+    envelope = {
+        "project": project_id,
+        "requestId": request_id,
+        "request": inner,
+        "model": model,
+        "userAgent": user_agent,
+    }
+    has_tools = bool(inner.get("tools")) or bool(inner.get("toolConfig"))
+    if has_tools:
+        envelope["requestType"] = "agent"
+    return envelope
+
+
+def _stream_once(url, config, body_bytes):
+    """One streaming attempt; relays STATUS + raw SSE bytes to stdout.
+
+    Returns the upstream status so the caller can decide whether the next
+    endpoint or a non-200 passthrough is the right move.
+    """
+    read_fd, write_fd = os.pipe()
+    proc = None
+    writer = None
+    try:
+        args = [
+            "curl",
+            "--disable",
+            "--silent",
+            "--show-error",
+            "--no-buffer",
+            "--dump-header",
+            "-",
+            "--config",
+            "-",
+            "--proto",
+            "=https",
+            "--connect-timeout",
+            "10",
+            "--max-time",
+            "300",
+            "--data-binary",
+            f"@/dev/fd/{read_fd}",
+            url,
+        ]
+        proc = subprocess.Popen(
+            args,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            pass_fds=(read_fd,),
+            env=ENV,
+            bufsize=0,
+        )
+        os.close(read_fd)
+        read_fd = -1
+
+        def feed_body():
+            try:
+                view = memoryview(body_bytes)
+                offset = 0
+                while offset < len(view):
+                    written = os.write(write_fd, view[offset : offset + 65536])
+                    if written <= 0:
+                        break
+                    offset += written
+            except OSError:
+                pass
+            finally:
+                try:
+                    os.close(write_fd)
+                except OSError:
+                    pass
+
+        writer = threading.Thread(target=feed_body, daemon=True)
+        writer.start()
+        write_fd = -1
+        try:
+            proc.stdin.write(config)
+            proc.stdin.close()
+        except OSError:
+            pass
+
+        status, content_type = _read_http_status_and_type(proc.stdout)
+        safe_ct = re.sub(r"[\r\n]+", "", content_type or "application/octet-stream")[:128]
+        sys.stdout.buffer.write(f"STATUS {status} {safe_ct}\n".encode("ascii"))
+        sys.stdout.buffer.flush()
+        while True:
+            chunk = proc.stdout.read1(16384) if hasattr(proc.stdout, "read1") else proc.stdout.read(16384)
+            if not chunk:
+                break
+            sys.stdout.buffer.write(chunk)
+            sys.stdout.buffer.flush()
+        proc.wait(timeout=5)
+        return status
+    finally:
+        for fd in (read_fd, write_fd):
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        if writer is not None:
+            writer.join(timeout=1)
+
+
+def oauth_stream(request):
+    """Stream Code Assist inference over an OAuth access token.
+
+    The counterpart of `api_key_stream`, but for the subscription path: it talks
+    to cloudcode-pa with the account's Bearer token instead of generativelanguage
+    with an API key. Wire format matches the official Antigravity client, so the
+    response comes back SSE-wrapped as `{"response": {...}}` -- which the worker's
+    parser already unwraps.
+    """
+    model = request.get("model")
+    access_token = request.get("access_token")
+    proxy_url = request.get("proxy_url")
+    project_id = request.get("project_id")
+    body = request.get("body")
+    request_id = request.get("request_id")
+    if (
+        not isinstance(model, str)
+        or not MODEL.fullmatch(model)
+        or not isinstance(access_token, str)
+        or not ACCESS_TOKEN_RE.fullmatch(access_token)
+        or not isinstance(proxy_url, str)
+        or not isinstance(project_id, str)
+        or not (1 <= len(project_id) <= 128)
+        or not isinstance(body, dict)
+    ):
+        sys.stdout.buffer.write(b"STATUS 400 application/json\n")
+        sys.stdout.buffer.flush()
+        return 1
+    if request_id is None:
+        request_id = "agent/%s/%d/%s/%d" % (
+            uuid.uuid4(),
+            int(time.time() * 1000),
+            uuid.uuid4().hex[:8],
+            len(body.get("contents") or []) if isinstance(body.get("contents"), list) else 0,
+        )
+    if not isinstance(request_id, str) or not OFFICIAL_REQUEST_ID_RE.fullmatch(request_id):
+        sys.stdout.buffer.write(b"STATUS 400 application/json\n")
+        sys.stdout.buffer.flush()
+        return 1
+    envelope = wrap_craggemini_request(
+        body,
+        project_id=project_id,
+        model=model,
+        user_agent=ANTIGRAVITY_USER_AGENT,
+        request_id=request_id,
+    )
+    if envelope is None:
+        sys.stdout.buffer.write(b"STATUS 400 application/json\n")
+        sys.stdout.buffer.flush()
+        return 1
+    body_bytes = json.dumps(envelope, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if len(body_bytes) > 4 * 1024 * 1024:
+        sys.stdout.buffer.write(b"STATUS 413 application/json\n")
+        sys.stdout.buffer.flush()
+        return 1
+    config = "".join(
+        f"{key} = {json.dumps(value)}\n"
+        for key, value in (
+            ("proxy", proxy_url),
+            ("noproxy", ""),
+            ("header", f"Authorization: Bearer {access_token}"),
+            ("header", f"User-Agent: {ANTIGRAVITY_USER_AGENT}"),
+            ("header", f"X-Goog-Api-Client: {ANTIGRAVITY_API_CLIENT}"),
+            ("header", "Content-Type: application/json"),
+            ("header", "Accept: text/event-stream"),
+        )
+    ).encode("utf-8")
+    try:
+        # daily first, then production: same order the official client uses, and
+        # a single-host outage should not fail the turn.
+        status = 0
+        for base in CODE_ASSIST_ENDPOINTS:
+            status = _stream_once(base + "streamGenerateContent?alt=sse", config, body_bytes)
+            # 0 is a transport failure and these are upstream-side; only then is
+            # replaying against the other host meaningful.
+            if status in (0, 404, 500, 502, 503, 504):
+                continue
+            return 0 if status == 200 else 1
+        return 1
+    except (OSError, subprocess.SubprocessError):
+        try:
+            sys.stdout.buffer.write(b"STATUS 0 error\n")
+            sys.stdout.buffer.flush()
+        except OSError:
+            pass
+        return 1
+
+
 if __name__ == "__main__":
     request = json.load(sys.stdin)
     if sys.argv[1] in ("api_key", "api-key-models") and re.fullmatch(
@@ -1931,6 +2137,8 @@ if __name__ == "__main__":
         r"[A-Za-z0-9_-]{20,256}", request["api_key"]
     ):
         raise SystemExit(api_key_stream(request))
+    elif sys.argv[1] == "oauth-stream":
+        raise SystemExit(oauth_stream(request))
     elif sys.argv[1] == "api-key-chat" and re.fullmatch(
         r"[A-Za-z0-9_-]{20,256}", request["api_key"]
     ):

@@ -187,6 +187,7 @@ ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
 CODE = re.compile(r"[A-Za-z0-9._~/-]{1,2048}\Z")
 API_KEY = re.compile(r"[A-Za-z0-9_-]{20,256}\Z")
 OAUTH_ACCESS_TOKEN = re.compile(r"[A-Za-z0-9._~+/-]{1,4096}={0,2}\Z")
+DIRECT_ACCESS_TOKEN_RE = OAUTH_ACCESS_TOKEN
 OAUTH_REFRESH_TOKEN = re.compile(r"1//[0-9A-Za-z._~+/-]{6,2048}\Z")
 OAUTH_AUTH_METHODS = frozenset(
     {
@@ -8392,14 +8393,17 @@ class Host:
 
     def _schedule_provision_locked(self, identifier, proxy_url, egress_options=None):
         env = self.environments.get(identifier)
+        # oauth_runtime_issue (bwrap/openvt/egress) gates only the agy native
+        # session; a Code Assist turn needs none of it, so direct environments
+        # must still be allowed to discover their models and plan.
         if (
             not env
             or env.get("auth_method", "oauth") != "oauth"
             or env.get("oauth_imported")
             or env.get("auth_state") != "authorized"
             or not env.get("profile")
-            or self.egress is None
-            or self.oauth_runtime_issue() is not None
+            or (self.egress is None and not self._direct_oauth(env))
+            or (not self._direct_oauth(env) and self.oauth_runtime_issue() is not None)
         ):
             return False
         has_models = bool(env.get("call_models"))
@@ -8959,10 +8963,32 @@ class Host:
             return entry["result"]
         return result
 
+    def _direct_oauth(self, env):
+        """True when this environment is served straight from Code Assist.
+
+        Without an installed payload there is no agy to drive, so the native
+        path cannot run at all; an OAuth credential whose token we hold can
+        still authorize a turn, because Code Assist is a plain HTTPS endpoint.
+        `oauth_imported` environments are excluded: those carry a short-lived
+        access token without a refresh, which is enough to read account data but
+        not to serve inference.
+        """
+        if not env or env.get("auth_method", "oauth") != "oauth":
+            return False
+        if env.get("oauth_imported") is True:
+            return False
+        state = getattr(self, "payload_state", None)
+        return state is not None and state != "installed"
+
     def operation_account(
         self, env, *, allow_concurrent_infer=False, allow_reauth_probe=False
     ):
-        self.ensure_payload(legacy_install=False)
+        direct = self._direct_oauth(env)
+        # The payload is what agy executes. Neither direct path (API key, or
+        # OAuth served over Code Assist) touches it, so requiring it here locked
+        # out exactly the two credential kinds that work without one.
+        if not direct:
+            self.ensure_payload(legacy_install=False)
         allowed_states = (
             ("authorized", "reauth_required")
             if allow_reauth_probe
@@ -9006,9 +9032,12 @@ class Host:
         auth = profile and profile_secrets(directory / profile, uid, include_raw=True)
         if not auth:
             raise Failure(409, "gemini_oauth_required")
-        issue = self.oauth_runtime_issue()
-        if issue:
-            raise Failure(503, issue)
+        # oauth_runtime_issue covers bwrap/egress/openvt, which only the agy
+        # native session needs; Code Assist is reached over ordinary HTTPS.
+        if not direct:
+            issue = self.oauth_runtime_issue()
+            if issue:
+                raise Failure(503, issue)
         return uid, None, auth
 
     def _sync_profile_token(self, env, run):
@@ -9184,6 +9213,31 @@ class Host:
             if data.get("state") not in ("ok", "partial"):
                 self._raise_model_probe_failure(data, api_key=True)
             models = data.get("models", [])
+        elif self._direct_oauth(env):
+            # No agy on this host, so discover models the same way the account
+            # probe does: an ordinary Code Assist call with the account token.
+            data = read_account(
+                uid,
+                proxy_url,
+                "oauth-models",
+                profile=self.directory / env["id"] / env["profile"],
+                oauth_token={"project_id": (env.get("account") or {}).get("project_id")},
+                agy_path=self._agy_path(),
+            )
+            if data.get("state") not in ("ok", "partial"):
+                self._raise_model_probe_failure(data)
+            models = [
+                m
+                for m in (data.get("models") or ())
+                if isinstance(m, str) and MODEL.fullmatch(m)
+            ]
+            fetched_data = {
+                "models": models,
+                "quotas": data.get("quotas") if isinstance(data.get("quotas"), list) else None,
+                "model_catalog": data.get("model_catalog"),
+                "models_source": "code_assist",
+                "checked_at": data.get("checked_at") or now(),
+            }
         else:
             mod = invocation_module()
             run = Headless(
@@ -12112,6 +12166,23 @@ class Host:
             raise Failure(409, "gemini_operation_busy")
         if model not in env.get("call_models", []):
             raise Failure(409, "gemini_model_unavailable")
+        # OAuth without an installed payload has no agy to drive, so serve the
+        # turn straight from Code Assist. The account probe already resolved the
+        # project, so nothing else on this path needs the native stack.
+        oauth_direct = key is None and self._direct_oauth(env)
+        oauth_access_token = auth.get("access_token") if (oauth_direct and isinstance(auth, dict)) else None
+        if oauth_direct and not (
+            isinstance(oauth_access_token, str)
+            and DIRECT_ACCESS_TOKEN_RE.fullmatch(oauth_access_token)
+        ):
+            raise Failure(409, "gemini_oauth_required")
+        oauth_project = (env.get("account") or {}).get("project_id") if oauth_direct else None
+        if oauth_direct and not (
+            isinstance(oauth_project, str) and 1 <= len(oauth_project) <= 128
+        ):
+            # A consumer account that never onboarded has no project; loadCodeAssist
+            # would have created one, so treat this as not-ready rather than 500.
+            raise Failure(409, "gemini_environment_not_ready")
         wire_protocol = body.get("wire_protocol")
         if wire_protocol is not None and wire_protocol not in _NATIVE_VALID_WIRE_PROTOCOLS:
             raise Failure(400, "gemini_invalid_request")
@@ -12168,6 +12239,9 @@ class Host:
             "uid": uid,
             "key": key,
             "auth": auth,
+            "oauth_direct": oauth_direct,
+            "oauth_access_token": oauth_access_token,
+            "oauth_project": oauth_project,
             "proxy_url": proxy_url,
             "egress_options": normalize_egress_options(body.get("egress_options")),
             "model": model,
@@ -12195,6 +12269,8 @@ class Host:
         try:
             if ctx["key"]:
                 final_state, final_code = self._stream_api_key_infer(ctx, handler)
+            elif ctx.get("oauth_direct"):
+                final_state, final_code = self._stream_oauth_direct_infer(ctx, handler)
             else:
                 final_state, final_code = self._stream_native_infer(ctx, handler)
         except Failure as error:
@@ -12404,6 +12480,110 @@ class Host:
                     400: "gemini_invalid_request",
                     401: "gemini_api_key_invalid",
                     403: "gemini_api_key_invalid",
+                    404: "gemini_model_unavailable",
+                    429: "gemini_content_rejected" if content_rejected else "gemini_quota_exhausted",
+                }.get(status, "gemini_inference_failed")
+                http_status = status if 400 <= status <= 599 else 502
+                self._emit_json_error(
+                    handler,
+                    http_status,
+                    code,
+                    err_msg,
+                    retry_after_ms=retry_after_ms,
+                    upstream_reason=upstream_reason,
+                    content_rejected=content_rejected,
+                )
+                return "failed", code
+            handler.begin_sse()
+            while not cancel_event.is_set():
+                chunk = (
+                    proc.stdout.read1(_SSE_STREAM_READ_BYTES)
+                    if hasattr(proc.stdout, "read1")
+                    else proc.stdout.read(_SSE_STREAM_READ_BYTES)
+                )
+                if not chunk:
+                    break
+                handler.write_sse_chunk(self._redact_bytes(chunk, secret_bytes))
+            if cancel_event.is_set():
+                return "cancelled", "gemini_inference_cancelled"
+            return "completed", None
+        finally:
+            stop_proc()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=2)
+
+    def _stream_oauth_direct_infer(self, ctx, handler):
+        """Serve a turn from Code Assist with the account's OAuth token.
+
+        Same relay shape as the API-key path -- the account helper owns the HTTP
+        so the token never enters this process's argv -- but aimed at
+        cloudcode-pa and wrapped in the official Antigravity envelope.
+        """
+        access_token = ctx["oauth_access_token"]
+        cancel_event = ctx["entry"]["cancel_event"]
+        secret_bytes = (access_token.encode("utf-8"),)
+        proc = subprocess.Popen(
+            account_command(ctx["uid"], "oauth-stream"),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            bufsize=0,
+            env=SYSTEM_ENV,
+        )
+
+        def stop_proc():
+            if proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+        ctx["entry"]["cancel_fn"] = stop_proc
+        try:
+            payload = json.dumps(
+                {
+                    "access_token": access_token,
+                    "project_id": ctx["oauth_project"],
+                    "proxy_url": ctx["proxy_url"],
+                    "model": ctx["model"],
+                    "request_id": ctx.get("request_id"),
+                    "body": ctx["infer_body"],
+                },
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
+            proc.stdin.write(payload)
+            proc.stdin.close()
+            header_line = proc.stdout.readline(1024)
+            parts = header_line.decode("ascii", errors="replace").strip().split(" ", 2)
+            status = int(parts[1]) if len(parts) >= 2 and parts[0] == "STATUS" and parts[1].isdigit() else 0
+            ct = (parts[2] if len(parts) >= 3 else "").split(";", 1)[0].strip().lower()
+            if status != 200 or ct != "text/event-stream":
+                raw_err = proc.stdout.read(65536) if proc.stdout else b""
+                err_msg = None
+                retry_after_ms = None
+                upstream_reason = None
+                content_rejected = False
+                try:
+                    parsed_err = json.loads(raw_err) if raw_err else {}
+                    err_obj = parsed_err.get("error") if isinstance(parsed_err, dict) else None
+                    if isinstance(err_obj, dict) and isinstance(err_obj.get("message"), str):
+                        err_msg = err_obj["message"][:512]
+                    if status == 429:
+                        retry_after_ms, upstream_reason, content_rejected = (
+                            self._parse_google_quota_error(parsed_err)
+                        )
+                except ValueError:
+                    pass
+                code = {
+                    0: "gemini_proxy_error",
+                    400: "gemini_invalid_request",
+                    401: "gemini_oauth_required",
+                    403: "gemini_oauth_required",
                     404: "gemini_model_unavailable",
                     429: "gemini_content_rejected" if content_rejected else "gemini_quota_exhausted",
                 }.get(status, "gemini_inference_failed")
