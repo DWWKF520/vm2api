@@ -2000,7 +2000,7 @@ export function GeminiEnvironments({
           />
         )
       ) : null}
-      {payloadReady &&
+      {canInstall &&
       challenge?.id === environment.id &&
       environment.auth_state === 'authorizing' ? (
         <GeminiAuthorizationChallenge
