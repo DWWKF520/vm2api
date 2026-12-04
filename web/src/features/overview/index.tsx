@@ -23,8 +23,10 @@ import { cacheHitPct } from '@/lib/vm-usage'
 import { Card, CardContent } from '@/components/ui/card'
 import { PageHeader } from '@/components/page-header'
 import { QueryGate } from '@/components/query-gate'
+import { meQueryOptions } from '@/features/auth/queries'
 import { logStatsQueryOptions } from '@/features/logs/queries'
 import { ErrorCollectionSummary } from '@/features/overview/error-collection-summary'
+import { GeminiKpi } from '@/features/overview/gemini-kpi'
 import {
   HealthBar,
   HealthDonut,
@@ -67,6 +69,9 @@ function AlertChip({
 
 export function OverviewPage() {
   const dash = useQuery(dashboardQueryOptions())
+  // Gemini inventory is admin-only (the host socket is not exposed to tenants).
+  const me = useQuery(meQueryOptions())
+  const isAdmin = me.data?.role === 'admin'
   const since = opsSince('1h')
   const stats = useQuery(logStatsQueryOptions(since))
   const d = dash.data || {}
@@ -235,6 +240,7 @@ export function OverviewPage() {
               ringPct={cachePct}
               tone='good'
             />
+            <GeminiKpi enabled={isAdmin} />
           </div>
 
           <TrafficOps ops={ops} showModels />
