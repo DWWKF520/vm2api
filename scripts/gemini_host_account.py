@@ -1171,6 +1171,28 @@ def _refresh_profile_token(proxy_url, profile, token, *, oauth_clients=None):
     return None, refreshed
 
 
+def refresh_profile_token_in_place(proxy_url, profile, *, oauth_clients=None):
+    """Refresh the on-disk token when it is near expiry, and say whether we did.
+
+    Used by the direct Code Assist path: the control plane asks for a token on
+    every turn, and an expired one only surfaces as a 401 from upstream. The
+    refresh_token lives only here, so this is the one place that can renew it.
+    Returns `{refreshed, state}` and never throws for the ordinary cases.
+    """
+    token = read_token(profile)
+    if token is None:
+        return {"refreshed": False, "state": "reauth_required"}
+    if not _token_needs_refresh(token):
+        return {"refreshed": False, "state": "ok"}
+    merged, outcome = _refresh_profile_token(
+        proxy_url, profile, token, oauth_clients=oauth_clients
+    )
+    if merged is not None:
+        return {"refreshed": True, "state": "ok"}
+    state = outcome.get("state") if isinstance(outcome, dict) else None
+    return {"refreshed": False, "state": state or "error"}
+
+
 FETCH_MODELS_TIMEOUT = 15
 LOAD_ASSIST_FALLBACK_BUDGET_SECS = 20.0
 
@@ -2135,6 +2157,12 @@ if __name__ == "__main__":
             request["proxy_url"],
             sys.argv[2],
             project_id=project_hint,
+            oauth_clients=request.get("oauth_clients"),
+        )
+    elif sys.argv[1] == "oauth_refresh_in_place":
+        result = refresh_profile_token_in_place(
+            request["proxy_url"],
+            sys.argv[2],
             oauth_clients=request.get("oauth_clients"),
         )
     elif sys.argv[1] == "proxy-probe":

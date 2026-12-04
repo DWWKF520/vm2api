@@ -5533,7 +5533,12 @@ export function createGeminiScheduler({
                 // other provider uses. The host decides whether the account is
                 // eligible (it answers 409 for anything else), and the
                 // credential is read per turn and never cached here.
-                const codeAssist = await callHost('code-assist-token', { id }).catch(() => null)
+                // `proxy_url` lets the host refresh a near-expiry token before
+                // handing it over; otherwise the only symptom is a 401 upstream.
+                const codeAssist = await callHost('code-assist-token', {
+                  id,
+                  proxy_url: proxyUrl,
+                }).catch(() => null)
                 if (codeAssist?.access_token) {
                   // This path only speaks the native Gemini wire format: the
                   // request body is built for agy and the response is relayed as

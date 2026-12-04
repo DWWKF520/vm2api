@@ -2670,7 +2670,7 @@ def read_account(
     agy_path=None,
 ):
     payload = {"proxy_url": proxy_url, "api_key": api_key, "oauth_token": oauth_token}
-    if method in ("oauth_refresh_import", "oauth", "oauth-models"):
+    if method in ("oauth_refresh_import", "oauth", "oauth-models", "oauth_refresh_in_place"):
         oauth_clients = _resolve_host_oauth_clients(agy_path=agy_path)
         if oauth_clients:
             payload["oauth_clients"] = oauth_clients
@@ -11784,16 +11784,40 @@ class Host:
             # proxy agent as every other provider) but the credential stays in
             # this root-only profile, so it is handed out per call instead of
             # being mirrored into the panel's state.
+            #
+            # The access token is short-lived (about an hour). Handing out a
+            # cached one would simply fail upstream with 401, so refresh here
+            # when it is near expiry -- that is the only place that owns the
+            # refresh_token.
             if not self._direct_oauth(env):
                 raise Failure(409, "gemini_oauth_required")
             profile = env.get("profile")
             if not profile:
                 raise Failure(409, "gemini_oauth_required")
-            opened = profile_secrets(
-                self.directory / identifier / profile,
-                self.env_uid(env),
-                include_raw=True,
-            )
+            directory = self.directory / identifier / profile
+            uid = self.env_uid(env)
+
+            refresh_proxy_url = body.get("proxy_url")
+            if refresh_proxy_url is not None:
+                proxy_config(refresh_proxy_url)
+            refreshed = False
+            if isinstance(refresh_proxy_url, str):
+                outcome = read_account(
+                    uid,
+                    refresh_proxy_url,
+                    "oauth_refresh_in_place",
+                    profile=directory,
+                    oauth_token={
+                        "auth_method": "consumer",
+                        "oauth_client_key": "consumer",
+                        "project_id": (env.get("account") or {}).get("project_id"),
+                    },
+                    timeout=OAUTH_ACCOUNT_READ_TIMEOUT,
+                    agy_path=self._agy_path(),
+                )
+                refreshed = outcome.get("refreshed") is True
+
+            opened = profile_secrets(directory, uid, include_raw=True)
             if not opened:
                 raise Failure(409, "gemini_oauth_required")
             _secrets, raw = opened
@@ -11811,6 +11835,7 @@ class Host:
                 "access_token": access_token,
                 "project_id": project if isinstance(project, str) else None,
                 "expires_at": expires_at if isinstance(expires_at, str) else None,
+                "refreshed": refreshed,
             }
         if operation == "logout":
             if env.get("auth_method", "oauth") != "oauth":
