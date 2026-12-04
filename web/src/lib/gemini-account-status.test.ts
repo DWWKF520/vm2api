@@ -200,6 +200,28 @@ describe('Gemini account presentation', () => {
     )
   })
 
+  it('does not let agy sandbox prerequisites block a kernel-less direct account', () => {
+    // Without a kernel the turn is served from Code Assist over HTTPS, so bwrap,
+    // openvt and egress are irrelevant and must not mark the slot unschedulable.
+    expect(
+      geminiHostBlocker(candidate, {
+        available: true,
+        payload_state: 'not_configured',
+        payload_issue: 'gemini_payload_source_missing',
+        release_activated: false,
+        oauth_runtime_issue: 'gemini_sandbox_apparmor_restricted',
+      })
+    ).toBeNull()
+    // A kernel that is installed but not activated still needs a voucher.
+    expect(
+      geminiHostBlocker(candidate, {
+        available: true,
+        payload_state: 'installed',
+        release_activated: false,
+      })
+    ).toBe('请先兑换 CRAGGemini 内核')
+  })
+
   it.each([
     ['running', 'pending', '宿主推理进行中'],
     ['completed', 'host_verified', '上次宿主推理成功'],

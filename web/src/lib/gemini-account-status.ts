@@ -176,7 +176,16 @@ export function geminiHostBlocker(
   if (inventory?.payload_state === 'installed' && inventory?.release_activated === false) {
     return '请先兑换 CRAGGemini 内核'
   }
-  if (environment.auth_method === 'oauth' && inventory?.oauth_runtime_issue) {
+  // The sandbox/egress prerequisites in `oauth_runtime_issue` (bwrap, openvt,
+  // kin-egress) exist to run agy. With no kernel installed there is no agy and
+  // turns are served straight from Code Assist over HTTPS, so these must not
+  // block the account. They still matter once a kernel is installed.
+  const nativePathNeedsSandbox = inventory?.payload_state === 'installed'
+  if (
+    nativePathNeedsSandbox &&
+    environment.auth_method === 'oauth' &&
+    inventory?.oauth_runtime_issue
+  ) {
     const code = inventory.oauth_runtime_issue
     return Object.prototype.hasOwnProperty.call(OAUTH_RUNTIME_LABELS, code)
       ? OAUTH_RUNTIME_LABELS[code]
