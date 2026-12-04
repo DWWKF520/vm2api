@@ -99,7 +99,14 @@ ANTIGRAVITY_FALLBACK_USER_AGENTS = (
 )
 GEMINI_API = "https://generativelanguage.googleapis.com/v1beta"
 GEMINI_MODELS = GEMINI_API + "/models?pageSize=1000"
-ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/bin", "LANG": "C.UTF-8"}
+# HOME must be present: this runs under a UID without a passwd entry, and curl's
+# OpenSSL backend then fails certificate verification outright -- even with
+# --cacert pointing at a readable bundle. The directory is never written to.
+ENV = {
+    "PATH": "/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/bin",
+    "LANG": "C.UTF-8",
+    "HOME": "/tmp",
+}
 TOKEN_FILE = "home/.gemini/antigravity-cli/antigravity-oauth-token"
 
 

@@ -124,7 +124,7 @@ SHARD_RESTART_BACKOFF_MAX = 60.0
 SHARD_ID = re.compile(r"shard-[0-9]{1,4}\Z")
 LIFECYCLE_ACTIONS = frozenset({"pause", "resume", "recycle", "reset_circuit"})
 SCHEDULING_STRATEGIES = frozenset({"balanced", "fill", "round_robin"})
-AUTH_TTL = 300
+AUTH_TTL = 900
 AUTH_MIN_SETTLE_SECONDS = 3.0
 AUTH_SETTLE_SECONDS = 6.0
 # Antigravity's own sign-in request, read off `agy --mode plan`: same client,
@@ -305,6 +305,11 @@ AUTH_FAILURE = re.compile(
     rb"(invalid authorization code|failed to exchange|authentication failed)", re.I
 )
 SYSTEM_ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/bin", "LANG": "C.UTF-8"}
+# The account helper drops to a UID with no passwd entry, and curl's OpenSSL
+# backend then fails certificate verification outright ("unspecified certificate
+# verification error") even with --cacert. Giving it any HOME restores the trust
+# store lookup; the directory itself is never written to.
+ACCOUNT_ENV = {**SYSTEM_ENV, "HOME": "/tmp"}
 PAYLOAD_FILES = (
     "manifest.json",
     "manifest.sig",
@@ -2676,7 +2681,7 @@ def read_account(
             check=True,
             timeout=timeout,
             capture_output=True,
-            env=SYSTEM_ENV,
+            env=ACCOUNT_ENV,
         )
         return json.loads(result.stdout)
     except subprocess.TimeoutExpired:
@@ -7609,7 +7614,7 @@ class Host:
                 check=True,
                 timeout=45,
                 capture_output=True,
-                env=SYSTEM_ENV,
+                env=ACCOUNT_ENV,
             )
             result = json.loads(completed.stdout)
         except subprocess.TimeoutExpired:
@@ -10109,7 +10114,14 @@ class Host:
                 self.stop_run(identifier)
             else:
                 self.update_run(entry)
-        if self.terminals or self.pending or self.runs or self.native_sessions:
+        # Everything here needs agy except a DirectLogin, which talks to Code
+        # Assist itself. Requiring the payload whenever *any* pending session
+        # exists cancelled exactly those sign-ins on a payload-less host, which
+        # is the case DirectLogin exists for.
+        pending_needs_payload = any(
+            not isinstance(login, DirectLogin) for login in self.pending.values()
+        )
+        if self.terminals or self.runs or self.native_sessions or pending_needs_payload:
             try:
                 self.ensure_payload(legacy_install=False)
             except Failure:
@@ -10123,7 +10135,12 @@ class Host:
                     self.stop_terminal(identifier)
                 for identifier in list(self.pending):
                     self.cancel(identifier)
-                    env = self.environments[identifier]
+                    # A missing environment must not take the daemon down: this
+                    # runs inside the cleanup loop, whose caller treats any
+                    # escape as fatal.
+                    env = self.environments.get(identifier)
+                    if env is None:
+                        continue
                     env["auth_state"] = "reauth_required"
                     self.touch_environment(env)
                     self.save()
@@ -10158,7 +10175,11 @@ class Host:
                 )
                 login.close(preserve=True)
                 install_id = env_installation_id(env)
-                if install_id:
+                # The agy path writes the installation id into the profile the CLI
+                # just created. DirectLogin has no such directory yet -- it
+                # materializes one below and passes the id into that helper, so
+                # writing here would fail on a missing path.
+                if install_id and direct_token_doc is None:
                     profile_dir = self.directory / identifier / login.attempt
                     try:
                         _write_agy_installation_ids(
@@ -10708,6 +10729,10 @@ class Host:
             "capabilities": list(FULL_CAPABILITIES if method == "api_key" else NATIVE_CAPABILITIES),
             "kernel_version": self.payload_version,
             "models": list(call_models) if has_call_models else [],
+            # The control plane collapses and policy-filters this list itself, and
+            # it reads `call_models` for that -- `models` alone left every
+            # environment with an empty visible model list.
+            "call_models": list(call_models) if has_call_models else [],
             "models_discovered": has_call_models,
             "account": account,
             **(
@@ -11517,7 +11542,14 @@ class Host:
             )
             if slot is None:
                 raise Failure(409)
-            self.ensure_payload()
+            # The payload only matters for executing agy. An API-key environment
+            # never touches it, and an OAuth environment is created *before* it is
+            # authorized -- on a payload-less host it must be creatable now so it
+            # can later be served over Code Assist. So require the payload only
+            # when this host genuinely has one installed, which is exactly the
+            # case where the agy path is what will run.
+            if method != "api_key" and getattr(self, "payload_state", None) == "installed":
+                self.ensure_payload()
             account = {}
             call_models = None
             imported_token_doc = None
@@ -11939,6 +11971,11 @@ class Host:
                 raise Failure(503, code, stage=stage) from error
         if operation == "complete":
             login = self.pending.get(identifier)
+            # A missing session must report as such: an expired or restarted
+            # attempt has no login object, and the payload gate below would
+            # otherwise blame the payload for what is really a dead attempt.
+            if login is None:
+                raise Failure(409)
             # The agy path needs its payload to finish the CLI's post-login
             # sequence; DirectLogin has already redeemed the code itself.
             if not isinstance(login, DirectLogin):
