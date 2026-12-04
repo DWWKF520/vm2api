@@ -6,7 +6,12 @@ import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { checkAdditive, classifyStatement, resolveEngine, splitStatements } from '../../deploy/bluegreen/migration-guard.mjs'
+import {
+  checkAdditive,
+  classifyStatement,
+  resolveEngine,
+  splitStatements,
+} from '../../deploy/bluegreen/migration-guard.mjs'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 const GUARD = path.join(ROOT, 'deploy/bluegreen/migration-guard.mjs')
@@ -19,6 +24,24 @@ const sqlite = (name, sql) => ({ engine: 'sqlite', files: [{ name, sql }] })
 test('068 multi-tier key permissions is additive on a small database', () => {
   const sql = fs.readFileSync(path.join(SQLITE_DIR, '068_multi_tier_key_permissions.sql'), 'utf8')
   const v = checkAdditive({ ...sqlite('068_multi_tier_key_permissions.sql', sql), rowCount: () => 5 })
+  assert.equal(v.additive, true, JSON.stringify(v.reasons))
+})
+
+test('069 log error details and hop correlation is additive even on a huge database (#1845)', () => {
+  const sql = fs.readFileSync(path.join(SQLITE_DIR, '069_log_error_details_and_hop_correlation.sql'), 'utf8')
+  const v = checkAdditive({
+    ...sqlite('069_log_error_details_and_hop_correlation.sql', sql),
+    rowCount: () => 10_000_000,
+  })
+  assert.equal(v.additive, true, JSON.stringify(v.reasons))
+})
+
+test('070 usage_logs advisor billing is additive even on a huge database', () => {
+  const sql = fs.readFileSync(path.join(SQLITE_DIR, '070_usage_logs_advisor_billing.sql'), 'utf8')
+  const v = checkAdditive({
+    ...sqlite('070_usage_logs_advisor_billing.sql', sql),
+    rowCount: () => 10_000_000,
+  })
   assert.equal(v.additive, true, JSON.stringify(v.reasons))
 })
 
@@ -169,6 +192,15 @@ test('every shipped SQLite migration classifies without throwing', () => {
       assert.ok(['create_table', 'add_column', 'create_index', 'unsafe'].includes(c.kind), `${f}: ${stmt}`)
     }
   }
+  const mig077 = fs.readFileSync(path.join(SQLITE_DIR, '077_vm_daily_session_creations.sql'), 'utf8')
+  const v077 = checkAdditive({ ...sqlite('077_vm_daily_session_creations.sql', mig077), rowCount: () => 0 })
+  assert.equal(v077.additive, true, JSON.stringify(v077.reasons))
+  const mig078 = fs.readFileSync(path.join(SQLITE_DIR, '078_slot_identities_and_credential_lifecycles.sql'), 'utf8')
+  const v078 = checkAdditive({
+    ...sqlite('078_slot_identities_and_credential_lifecycles.sql', mig078),
+    rowCount: () => 0,
+  })
+  assert.equal(v078.additive, true, JSON.stringify(v078.reasons))
 })
 
 // bg-deploy.sh 的调用方式：脚本经 stdin 交给 node，迁移文件名作参数
@@ -318,7 +350,11 @@ test('resolveEngine does not swallow config import errors and mirrors docker-ent
   assert.equal(await resolveEngine(prePg, { DATABASE_HOST: '127.0.0.1' }), 'sqlite')
 
   // 2. config.mjs 存在但语法/导入报错 → 必须抛错，不能静默回退 sqlite
-  const broken = fixtureRoot(t, { '100_add.sql': 'ALTER TABLE api_keys ADD COLUMN x TEXT;' }, { pgConfig: 'export const ???' })
+  const broken = fixtureRoot(
+    t,
+    { '100_add.sql': 'ALTER TABLE api_keys ADD COLUMN x TEXT;' },
+    { pgConfig: 'export const ???' },
+  )
   await assert.rejects(() => resolveEngine(broken, { VM2API_DB_DRIVER: 'postgres' }))
   const brokenCli = runCli(broken, ['100_add.sql'], { VM2API_DB_DRIVER: 'postgres' })
   assert.equal(brokenCli.status, 1, brokenCli.stdout + brokenCli.stderr)

@@ -164,6 +164,10 @@ function fillLeaf(price, platform, parent = null) {
   if (platform === 'anthropic') {
     out.cache_5m = isRate(price.cache_5m) ? price.cache_5m : out.input * 1.25
     out.cache_1h = isRate(price.cache_1h) ? price.cache_1h : out.input * 2
+  } else if (platform === 'google') {
+    // Gemini publishes no cache-write price: unspecified writes bill at the input rate (1×), per band.
+    out.cache_5m = isRate(price.cache_5m) ? price.cache_5m : out.input
+    out.cache_1h = isRate(price.cache_1h) ? price.cache_1h : out.cache_5m
   } else {
     out.cache_5m = isRate(price.cache_5m) ? price.cache_5m : 0
     out.cache_1h = isRate(price.cache_1h) ? price.cache_1h : out.cache_5m
@@ -654,4 +658,14 @@ export function modelsDevMeta(platform, id) {
   const row = readSnapshot()?.[platform]?.[id]
   if (!row) return null
   return { name: row.name ?? null, context: row.context ?? null }
+}
+
+export function listModelsDevModels(platform) {
+  const dict = readSnapshot()?.[platform]
+  if (!dict || typeof dict !== 'object') return []
+  return Object.entries(dict).map(([id, row]) => ({
+    id,
+    display_name: row?.name ?? null,
+    context: row?.context ?? null,
+  }))
 }

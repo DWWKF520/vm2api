@@ -14,6 +14,7 @@ import { fableRow } from '@/features/vm/usage-meter'
  */
 export type VmZone =
   | 'pool'
+  | 'quota_exhausted'
   | 'host_verified'
   | 'pending'
   | 'host_failed'
@@ -23,7 +24,7 @@ export type VmZone =
   | 'dead'
 export type VmZoneFilter = VmZone | 'all'
 
-export type ZoneDef = {
+type ZoneDef = {
   key: VmZone
   label: string
   hint: string
@@ -34,16 +35,23 @@ export type ZoneDef = {
 
 export const GEMINI_EVIDENCE_ZONES = [
   {
+    key: 'quota_exhausted',
+    label: '额度耗尽',
+    hint: '当前启用模型均被额度准入阻挡，等待额度恢复；不改变人工调度开关',
+    tone: 'warn',
+    color: 'var(--status-warn-solid)',
+  },
+  {
     key: 'host_verified',
-    label: '宿主推理成功',
-    hint: '最近一次宿主推理成功，不代表公共 API 端到端验证',
+    label: '近期推理完成',
+    hint: '已有业务完成或宿主测试证据，不代表全模型或任务质量保证',
     tone: 'ok',
     color: 'var(--status-ok-solid)',
   },
   {
     key: 'pending',
     label: '待验证',
-    hint: '授权中，或候选条件已满足但未观察到宿主推理成功',
+    hint: '授权中，或候选条件已满足但没有有效推理完成证据',
     tone: 'none',
     color: 'var(--status-none)',
   },
@@ -95,7 +103,7 @@ export const ZONES: readonly ZoneDef[] = [
   },
 ]
 
-export function zoneOfGroup(group: FleetGroup): VmZone {
+function zoneOfGroup(group: FleetGroup): VmZone {
   return group === 'bad' || group === 'revoke' || group === 'unschedulable'
     ? 'dead'
     : group
@@ -113,6 +121,7 @@ export function emptyZoneCounts(): Record<VmZone, number> {
     none: 0,
     dead: 0,
     host_verified: 0,
+    quota_exhausted: 0,
     pending: 0,
     host_failed: 0,
   }
@@ -156,8 +165,29 @@ function hasCustomCodexWindows(vm: Vm): boolean {
   )
 }
 
-/** 5H → 7D → Fable；Codex 若含非 5h/7d 实际周期（如 24h）则按实际窗口展示。 */
+/** 5H → 7D → Fable；Codex 若含非 5h/7d 实际周期（如 24h）则按实际窗口展示；Gemini API Key 无订阅窗口。 */
 export function vmWindows(vm: Vm): WindowReadout[] {
+  if (vm.gemini) {
+    if (vm.gemini.auth_method === 'api_key') return []
+    const probed = (w: '5h' | '7d') =>
+      vm.has_token && windowProbed(vm, w) ? usedPctOf(vm, w) : null
+    return [
+      {
+        key: '5h',
+        label: '5H',
+        pct: probed('5h'),
+        note: null,
+        reset: vm.reset_5h,
+      },
+      {
+        key: '7d',
+        label: '7D',
+        pct: probed('7d'),
+        note: null,
+        reset: vm.reset_7d,
+      },
+    ]
+  }
   if (hasCustomCodexWindows(vm)) {
     return (vm.codex_usage?.windows || []).map((w) => {
       const id = String(w.id || w.label || 'window')
@@ -215,6 +245,12 @@ export function bladeState(vm: Vm): BladeState {
   const zone = zoneOf(vm)
   if (zone === 'dead') return 'dead'
   if (zone === 'none' || !vm.has_token) return 'vacant'
+  if (vm.gemini) {
+    if (vm.gemini.auth_method === 'api_key') return 'live'
+    return windowProbed(vm, '5h') || windowProbed(vm, '7d')
+      ? 'live'
+      : 'unprobed'
+  }
   const anyCodex = Boolean(
     vm.codex_usage?.windows?.some(
       (w) => clampCodexPercent(w.used_percent) != null
@@ -227,7 +263,7 @@ export function bladeState(vm: Vm): BladeState {
 
 // ---------- 机架 ----------
 
-export type RackZone = { zone: ZoneDef; vms: Vm[] }
+type RackZone = { zone: ZoneDef; vms: Vm[] }
 
 export type Rack = {
   /** 节点 id；本机为 null。 */
@@ -274,10 +310,11 @@ export function buildRacks(vms: Vm[], filter: VmZoneFilter = 'all'): Rack[] {
   )
 }
 
-export type RackTotals = {
+type RackTotals = {
   groups: Record<FleetGroup, number>
   seatsUsed: number
   seatsMax: number
+  seatsUnknown: number
   /** 5H / 7D / 总计，逐行与单台 `vmCostLedger` 同口径相加。 */
   ledger: VmLedgerRow[]
 }
@@ -296,17 +333,20 @@ export function rackTotals(
       revoke: 0,
       unschedulable: 0,
       host_verified: 0,
+      quota_exhausted: 0,
       pending: 0,
       host_failed: 0,
     },
     seatsUsed: 0,
     seatsMax: 0,
+    seatsUnknown: 0,
     ledger: [],
   }
   const seenAccounts = new Set<string>()
   for (const vm of vms) {
     t.groups[fleetGroup(vm)] += 1
     if (vm.seats_max != null) {
+      if (vm.gemini && vm.seats_used == null) t.seatsUnknown++
       t.seatsUsed += Number(vm.seats_used) || 0
       t.seatsMax += Number(vm.seats_max) || 0
     }

@@ -1,4 +1,4 @@
-import { cragShopRoute } from './crag-shop.mjs'
+import { cragShopRoute, geminiCragShopRoute } from './crag-shop.mjs'
 
 /**
  * Panel RBAC.
@@ -14,6 +14,7 @@ export const PANEL_VIEWS = [
   'cluster',
   'vm',
   'import',
+  'pools',
   'specs',
   'proxies',
   'models',
@@ -42,16 +43,7 @@ const ROLE_VIEWS = {
 
 const ROLE_CAPS = {
   user: ['panel.read', 'vm.read', 'vm.schedule', 'vm.create', 'keys.write', 'billing.read'],
-  manager: [
-    'panel.read',
-    'vm.read',
-    'vm.schedule',
-    'vm.create',
-    'vm.import',
-    'vm.write',
-    'keys.write',
-    'billing.read',
-  ],
+  manager: ['panel.read', 'vm.read', 'vm.schedule', 'vm.create', 'vm.import', 'vm.write', 'keys.write', 'billing.read'],
   super: ['panel.read', 'vm.read', 'vm.schedule'],
   admin: ['*'],
 }
@@ -103,6 +95,7 @@ const USER_EXACT_GET = new Set([
   '/api/panel/onboarding',
   '/api/panel/vms',
   '/api/panel/vms/create-options',
+  '/api/panel/credentials/lifecycles',
   '/api/panel/pool/stream',
   '/api/panel/api-keys',
   '/api/panel/request-logs',
@@ -226,8 +219,7 @@ function managerVmPathAllowed(method, path) {
   const rest = m[2] || ''
   if (id === 'import' || id === 'package') return method === 'POST' && !rest
   if (USER_VM_DENIED.has(id)) return false
-  if (method === 'GET')
-    return rest === 'official-cc-bootstrap' || rest === 'oauth/credential'
+  if (method === 'GET') return rest === 'official-cc-bootstrap' || rest === 'oauth/credential'
   if (method === 'PUT' && rest === 'oauth/credential') return true
   if (method === 'POST') {
     return (
@@ -288,7 +280,7 @@ export function authorizePanelRoute(method, path, role) {
 
   // 订阅 CRAG 商城只对超级管理员开放；租户的免登录购买入口（/crag-shop/device）
   // 不走这里，由 panel-routes 单独处理。
-  const shopRoute = cragShopRoute(m, p)
+  const shopRoute = cragShopRoute(m, p) ?? geminiCragShopRoute(m, p)
   if (shopRoute) {
     return { ok: false, role: r, code: 'forbidden', message: '只有超级管理员可以管理 CRAG 订阅' }
   }
@@ -304,6 +296,11 @@ export function authorizePanelRoute(method, path, role) {
   if (p === '/api/panel/test-schedule/default' && m === 'PUT') {
     return { ok: false, role: r, code: 'forbidden', message: '当前权限无法执行此操作' }
   }
+  // Gemini `/usage` probe status, batch trigger, and per-environment probe are admin-only
+  // (mirrors `/api/panel/usage-probe` and `/api/panel/gemini/environments/*`).
+  if (p === '/api/panel/gemini/usage-probe' || /^\/api\/panel\/gemini\/environments\/[^/]+\/usage$/.test(p)) {
+    return { ok: false, role: r, code: 'forbidden', message: '当前权限无法执行此操作' }
+  }
 
   if (r === 'user' && isUserAllowed(m, p)) return { ok: true, role: r }
   if (r === 'manager' && isManagerAllowed(m, p)) return { ok: true, role: r }
@@ -314,6 +311,7 @@ export function authorizePanelRoute(method, path, role) {
     (p === '/api/panel/dashboard' ||
       p === '/api/panel/usage' ||
       p === '/api/panel/vms' ||
+      p === '/api/panel/credentials/lifecycles' ||
       p === '/api/panel/pool/stream' ||
       p === '/api/panel/cluster/nodes' ||
       p === '/api/panel/cluster/local' ||

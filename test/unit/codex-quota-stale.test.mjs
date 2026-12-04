@@ -7,9 +7,7 @@ import { handleCodexProtocol } from '../../src/lib/protocol/handle-codex.mjs'
 import { getVm, listVms, persistCodexUsage } from '../../src/lib/vm/vm-registry.mjs'
 import { persistCodexQuotaSnapshot } from '../../src/lib/vm/codex-slot.mjs'
 import { codexQuotaPark, CODEX_DEFAULT_PARK_MS } from '../../src/lib/protocol/codex-usage.mjs'
-import { resetOpenAIAccountRuntime } from '../../src/lib/pool/openai-account-runtime.mjs'
-
-beforeEach(() => resetOpenAIAccountRuntime())
+import { createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
 
 function fixture(t, extra = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-stale-'))
@@ -43,7 +41,7 @@ function fixture(t, extra = {}) {
   return root
 }
 
-async function hop(root, { headers = {}, code = 'usage_limit_reached', status = 429 } = {}) {
+async function hop(root, { headers = {}, code = 'usage_limit_reached', message = '', status = 429 } = {}) {
   let calls = 0
   const result = await handleCodexProtocol({
     req: { headers: {}, apiKeyKind: 'user' },
@@ -57,6 +55,7 @@ async function hop(root, { headers = {}, code = 'usage_limit_reached', status = 
     writeSSEHeaders() {},
     routing: {},
     projectRoot: root,
+    schedulerRuntime: createMockSchedulerRuntime({ projectRoot: root }),
     ops: {
       writeCodexKernelConfig() {},
       ensureCodexKernel: async () => ({ ok: true }),
@@ -67,7 +66,16 @@ async function hop(root, { headers = {}, code = 'usage_limit_reached', status = 
           status,
           committed: false,
           headers,
-          body: status === 200 ? { id: 'fixture-response' } : { error: { code, type: 'api_error' } },
+          body:
+            status === 200
+              ? { id: 'fixture-response' }
+              : {
+                  error: {
+                    ...(code ? { code } : {}),
+                    type: 'api_error',
+                    ...(message ? { message } : {}),
+                  },
+                },
         }
       },
     },
@@ -96,6 +104,21 @@ test('quota error without headers invalidates cached below-cap percentages in th
   assert.equal(codexQuotaPark(vm.codex.extra, until - 1).limited, true)
   assert.equal(codexQuotaPark(vm.codex.extra, until + 1).limited, false)
   assert.deepEqual(values(root).windows, [null, null], 'park expiry cannot resurrect stale percentages')
+})
+
+test('message-only HTTP 400 usage limit parks the slot and invalidates cached below-cap percentages', async (t) => {
+  const root = fixture(t)
+  await hop(root, { status: 400, code: '', message: 'The usage limit has been reached' })
+  const { vm, summary, windows } = values(root)
+  assert.deepEqual(windows, [null, null])
+  assert.equal(summary.utilization_5h, null)
+  assert.equal(summary.utilization_7d, null)
+  assert.equal(vm.codex.usage.quota.utilization_5h, null)
+  assert.equal(vm.schedulable, true)
+  const until = Date.parse(vm.codex.extra.codex_limited_until)
+  assert.ok(Number.isFinite(until) && until > Date.now())
+  assert.equal(codexQuotaPark(vm.codex.extra, until - 1).limited, true)
+  assert.equal(codexQuotaPark(vm.codex.extra, until + 1).limited, false)
 })
 
 test('quota error keeps fresh partial headers but does not revive an old alias for the missing window', async (t) => {

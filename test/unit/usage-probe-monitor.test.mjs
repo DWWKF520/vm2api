@@ -1,11 +1,17 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
 import {
   isUsageProbeDue,
   isUsageProbeTarget,
   normalizeUsageProbeConfig,
   createUsageProbeMonitor,
 } from '../../src/lib/oauth/usage-probe-monitor.mjs'
+import {
+  codexUnifiedForUsageProbe,
+  buildCodexUsageView,
+  extraToCodexSnapshot,
+} from '../../src/lib/protocol/codex-usage.mjs'
 
 const live = {
   id: 'vm-13',
@@ -125,9 +131,11 @@ test('invalid_grant slots are not usage-probe targets', () => {
   )
 })
 
+// A live window must reset in the future relative to the monitor's wall clock; a fixed
+// date silently turns this fixture into an elapsed window once the date passes.
 const liveExtra = {
   headers: {
-    '5h': { utilization: 0.2, status: 'allowed', reset: '2026-12-01T16:00:00.000Z' },
+    '5h': { utilization: 0.2, status: 'allowed', reset: new Date(Date.now() + 3 * 3600_000).toISOString() },
   },
 }
 
@@ -253,4 +261,129 @@ test('#163 A18: a failed hop keeps the old sample and backs off instead of retry
   const second = await monitor.probeNow('vm-13')
   assert.equal(second.reason, 'probe_backoff')
   assert.equal(calls, 1)
+})
+
+test('codex extra: an elapsed 5h reset schedules the one /usage hop', () => {
+  const now = Date.parse('2026-11-26T12:22:00.000Z')
+  const unified = codexUnifiedForUsageProbe({
+    codex_5h_used_percent: 100,
+    codex_5h_window_minutes: 300,
+    codex_5h_reset_at: '2026-11-26T11:59:33.000Z',
+    codex_7d_used_percent: 67,
+    codex_7d_window_minutes: 10080,
+    codex_7d_reset_at: '2026-12-02T03:13:55.000Z',
+    codex_usage_updated_at: '2026-11-26T11:34:32.601Z',
+  })
+  assert.deepEqual(isUsageProbeDue({ unified }, { now }), { due: true, reason: 'extra_window_elapsed' })
+})
+
+test('codex extra: a fresh sample after the reset holds for the gap', () => {
+  const now = Date.parse('2026-11-26T12:22:00.000Z')
+  const unified = codexUnifiedForUsageProbe({
+    codex_5h_used_percent: 2,
+    codex_5h_window_minutes: 300,
+    codex_5h_reset_at: '2026-11-26T11:59:33.000Z',
+    codex_usage_updated_at: '2026-11-26T12:07:36.000Z',
+  })
+  assert.equal(isUsageProbeDue({ unified }, { now }).due, false)
+})
+
+test('codex extra: a window still in the future stays passive', () => {
+  const now = Date.parse('2026-11-26T12:22:00.000Z')
+  const unified = codexUnifiedForUsageProbe({
+    codex_5h_used_percent: 40,
+    codex_5h_window_minutes: 300,
+    codex_5h_reset_at: '2026-11-26T16:00:00.000Z',
+    codex_usage_updated_at: '2026-11-26T12:00:00.000Z',
+  })
+  assert.deepEqual(isUsageProbeDue({ unified }, { now }), { due: false, reason: 'list_passive_only' })
+})
+
+test('codex extra: empty extra degrades to the never-sampled hop', () => {
+  assert.deepEqual(isUsageProbeDue({ unified: codexUnifiedForUsageProbe({}) }, { now: 0 }), {
+    due: true,
+    reason: 'never_sampled_official',
+  })
+})
+
+test('codex extra: primary/secondary aliases classify into the 5h/7d windows', () => {
+  const unified = codexUnifiedForUsageProbe({
+    codex_primary_window_minutes: 10080,
+    codex_primary_reset_at: '2026-12-02T03:13:55.000Z',
+    codex_secondary_window_minutes: 300,
+    codex_secondary_reset_at: '2026-11-26T11:59:33.000Z',
+    codex_usage_updated_at: '2026-11-26T11:34:32.601Z',
+  })
+  assert.equal(unified.headers['5h'].reset, '2026-11-26T11:59:33.000Z')
+  assert.equal(unified.headers['7d'].reset, '2026-12-02T03:13:55.000Z')
+  assert.equal(unified.headers.sampled_at, '2026-11-26T11:34:32.601Z')
+  assert.equal(unified.last_probe.at, '2026-11-26T11:34:32.601Z')
+})
+
+test('codex extra: the summarized slot shape (codex_usage view, no extra) drives the elapsed hop', () => {
+  // listVms() summarizes: the slot-file extra is dropped, the built view stays.
+  // The monitor must work from exactly that shape, not only from raw extra.
+  const now = Date.parse('2026-11-26T12:22:00.000Z')
+  const view = buildCodexUsageView(
+    extraToCodexSnapshot({
+      codex_5h_used_percent: 100,
+      codex_5h_window_minutes: 300,
+      codex_5h_reset_at: '2026-11-26T11:59:33.000Z',
+      codex_7d_used_percent: 67,
+      codex_7d_window_minutes: 10080,
+      codex_7d_reset_at: '2026-12-02T03:13:55.000Z',
+      codex_usage_updated_at: '2026-11-26T11:34:32.601Z',
+    }),
+  )
+  const unified = codexUnifiedForUsageProbe(view)
+  assert.deepEqual(isUsageProbeDue({ unified }, { now }), { due: true, reason: 'extra_window_elapsed' })
+})
+
+test('codex extra: a summarized slot without codex_usage stays never-sampled', () => {
+  assert.deepEqual(isUsageProbeDue({ unified: codexUnifiedForUsageProbe(null) }, { now: 0 }), {
+    due: true,
+    reason: 'never_sampled_official',
+  })
+})
+
+test('codex extra: an active codex slot with a stale sample hops before any reset elapses', () => {
+  // The mid-window burn shape: the 5h window is still live (reset in the
+  // future) but the newest sample is older than stale_sec. The elapsed-window
+  // hop (#1951) never fires here; `isActive` covering codex slots makes this
+  // `sample_stale` hop refresh the snapshot instead of serving on stale data.
+  const now = Date.parse('2026-12-02T06:20:00.000Z')
+  const unified = codexUnifiedForUsageProbe({
+    codex_5h_used_percent: 0,
+    codex_5h_window_minutes: 300,
+    codex_5h_reset_at: '2026-12-02T10:33:53.000Z',
+    codex_7d_used_percent: 16,
+    codex_7d_window_minutes: 10080,
+    codex_7d_reset_at: '2026-12-09T05:33:53.000Z',
+    codex_usage_updated_at: '2026-12-02T02:15:29.484Z',
+  })
+  assert.deepEqual(isUsageProbeDue({ unified }, { now, staleMs: 300_000, active: true }), {
+    due: true,
+    reason: 'sample_stale',
+  })
+  assert.deepEqual(isUsageProbeDue({ unified }, { now, staleMs: 300_000, active: false }), {
+    due: false,
+    reason: 'list_passive_only',
+  })
+})
+
+test('server.mjs usageProbeActive covers codex slots instead of returning false', () => {
+  // server.mjs is the entry point and cannot be imported by tests; assert on
+  // its source the same way test/unit/handover.test.mjs does. The codex
+  // branch must consult the codex_vm sticky bindings — a blanket `return
+  // // false` leaves the monitor blind to codex staleness (production
+  // 2026-12-02: a pinned slot burned its 5h window mid-cycle and 400-ed for
+  // 50 minutes because only the elapsed-window hop existed).
+  const src = fs.readFileSync(new URL('../../src/server.mjs', import.meta.url), 'utf8')
+  const start = src.indexOf('function usageProbeActive(')
+  const end = src.indexOf('\n}', start)
+  assert.ok(start > 0 && end > start, 'usageProbeActive must exist in src/server.mjs')
+  const body = src.slice(start, end)
+  assert.match(body, /isCodexVm\(vm\)/)
+  assert.match(body, /formatNodeKey\('codex_vm'/)
+  assert.doesNotMatch(body, /if \(isCodexVm\(vm\)\) return false/)
 })

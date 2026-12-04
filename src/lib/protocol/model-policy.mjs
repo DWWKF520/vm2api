@@ -1010,12 +1010,25 @@ export function applyBetaPolicyToHeader(
     if (!pass) return stripTokens(beta, [CONTEXT_1M])
     return want1m ? ensureContext1mBeta(beta) : beta
   }
-  // Unofficial / OAuth mimic. Client/stored betas are ignored.
-  // Bare unofficial never gets context-1m. Trailing [1m] on an allowed
-  // model (pass_context_1m / whitelist) is an explicit 1M opt-in.
+  // Unofficial / OAuth mimic. Caller betas are kept, required CLI tokens are
+  // then added. Unknown values reach the upstream and get its own verdict.
+  const caller = String(existingBeta || '')
+    .split(',')
+    .map((token) => token.trim())
+    .filter(Boolean)
   const mimic = unofficialMimicryBetaHeader(modelId)
-  if (want1m && pass) return ensureContext1mBeta(mimic)
-  return mimic
+  // Haiku <5.5 has a short allowlist of its own; caller tokens there are not
+  // accepted by the upstream, so keep that set intact.
+  if (mimic === HAIKU_BETA_HEADER) {
+    if (!want1m || !pass) return stripTokens(mimic, [CONTEXT_1M])
+    return ensureContext1mBeta(mimic)
+  }
+  const merged = joinBetas([
+    ...caller,
+    ...String(mimic || '').split(',').map((token) => token.trim()).filter(Boolean),
+  ])
+  if (!want1m || !pass) return stripTokens(merged, [CONTEXT_1M])
+  return ensureContext1mBeta(merged)
 }
 
 export function unofficialMimicryBetaHeader(modelId = '') {
@@ -1160,6 +1173,22 @@ export function validateBetweenToolsThinking(body = {}, { code = 'thinking_incom
     invalid('between_tools thinking does not support xhigh or max effort.')
 }
 
+function inlineToolDefinitionsOf(messages) {
+  if (!Array.isArray(messages)) return []
+  const defs = []
+  for (const message of messages) {
+    if (!Array.isArray(message?.content)) continue
+    for (const block of message.content) {
+      const def =
+        block?.type === 'tool_addition' && block.tool?.type === 'tool_definition' ? block.tool.definition : null
+      if (def && typeof def === 'object' && !Array.isArray(def) && typeof def.name === 'string' && def.name) {
+        defs.push(def)
+      }
+    }
+  }
+  return defs
+}
+
 /** Validate the caller contract before any model or persona rewrite. */
 export function validateToolChoice(body = {}) {
   const choice = body.tool_choice
@@ -1173,7 +1202,13 @@ export function validateToolChoice(body = {}) {
   if (!choice || typeof choice !== 'object' || !['auto', 'none', 'any', 'tool'].includes(choice.type))
     invalid('tool_choice.type must be auto, none, any, or tool.')
   const tools = Array.isArray(body.tools) ? body.tools : []
-  if (choice.type !== 'none' && tools.length === 0) invalid('tool_choice requires a non-empty tools list.')
-  if (choice.type === 'tool' && (!choice.name || !tools.some((tool) => tool?.name === choice.name)))
+  const inlineTools = inlineToolDefinitionsOf(body.messages)
+  if (choice.type !== 'none' && tools.length === 0 && inlineTools.length === 0)
+    invalid('tool_choice requires a non-empty tools list.')
+  if (
+    choice.type === 'tool' &&
+    (!choice.name ||
+      (!tools.some((tool) => tool?.name === choice.name) && !inlineTools.some((tool) => tool?.name === choice.name)))
+  )
     invalid('tool_choice.name must identify a supplied tool.')
 }

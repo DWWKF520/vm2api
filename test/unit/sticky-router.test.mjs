@@ -8,6 +8,7 @@ import {
   childDeclaredWithoutParent,
   explicitParentSessionId,
   isShortProbeRequest,
+  isSessionSideCall,
   mergeStickyConfig,
 } from '../../src/lib/pool/sticky-router.mjs'
 import { ProxyPool } from '../../src/lib/vm/proxy-pool.mjs'
@@ -801,6 +802,62 @@ test('disconnect_on_error config persists and runtime failure disables slot', ()
   pool2.stopScheduler()
 })
 
+test('isSessionSideCall matches main-thread side hops while leaving real turns alone', () => {
+  const ccSystem = [
+    { type: 'text', text: 'x-anthropic-billing-header: cc_version=2.1.325.4eb; cc_entrypoint=cli' },
+    { type: 'text', text: "You are Claude Code, Anthropic's official CLI for Claude." },
+  ]
+  // Production shape (issue #2541): title/compaction/heartbeat hop fired while
+  // the previous turn is still generating. CC system preamble, single short
+  // user turn, no tools, no tool_result, text-only content.
+  assert.equal(
+    isSessionSideCall({
+      system: ccSystem,
+      messages: [{ role: 'user', content: 'Generate a short title' }],
+    }),
+    true,
+  )
+  assert.equal(
+    isSessionSideCall({
+      system: ccSystem,
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'summarize status' }] }],
+    }),
+    true,
+  )
+  // Real follow-up turns always carry the tool_result of the previous turn.
+  assert.equal(
+    isSessionSideCall({
+      system: ccSystem,
+      messages: [{ role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: 'ok' }] }],
+    }),
+    false,
+  )
+  // Multi-turn conversation, tools present, structured blocks, long payloads.
+  const user = { role: 'user', content: 'hi' }
+  assert.equal(isSessionSideCall({ system: ccSystem, messages: [user, { role: 'assistant', content: 'x' }, user] }), false)
+  assert.equal(isSessionSideCall({ system: ccSystem, messages: [user], tools: [{ name: 'Bash' }] }), false)
+  assert.equal(
+    isSessionSideCall({ system: ccSystem, messages: [{ role: 'user', content: 'x'.repeat(121) }] }),
+    false,
+  )
+  // A plain short user turn without the CC preamble is a person's message:
+  // keep the seat (same discriminator as the companion probe).
+  assert.equal(isSessionSideCall({ messages: [{ role: 'user', content: 'hi' }] }), false)
+  assert.equal(
+    isSessionSideCall({
+      messages: [{ role: 'user', content: 'please refactor the scheduler module and explain every single change' }],
+    }),
+    false,
+  )
+  assert.equal(isSessionSideCall({ system: ccSystem, messages: [{ role: 'assistant', content: 'hi' }] }), false)
+  assert.equal(
+    isSessionSideCall({ system: ccSystem, messages: [{ role: 'user', content: [{ type: 'image', source: {} }] }] }),
+    false,
+  )
+  assert.equal(isSessionSideCall({ system: ccSystem, messages: [] }), false)
+  assert.equal(isSessionSideCall({}), false)
+})
+
 test('isShortProbeRequest matches one-shot test calls of any max_tokens', () => {
   // One-shot account probe with the CLI banner.
   assert.equal(
@@ -877,4 +934,306 @@ test('clearing a finished dialog slot keeps the VM and the original sticky expir
   assert.equal(after.bound_at, before.bound_at)
   assert.equal(r.resolve('sess:a').slotIndex, null)
   r.db?.close?.()
+})
+
+test('StickyRouter PG mode runs resolve/bind/clear/purgeExpired via Redis + async pgPool with zero sync PgSyncDb RPCs', async (t) => {
+  const { closeCacheRuntime, initCacheRuntime } = await import('../../src/lib/cache/index.mjs')
+  const dir = tmpDir('kin-sticky-pg-')
+  t.after(async () => {
+    await closeCacheRuntime()
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+
+  await closeCacheRuntime()
+  const rt = await initCacheRuntime({ redisConfig: null })
+  const redisKv = new Map()
+  rt.client.redis = {
+    get: async (k) => (redisKv.has(k) ? redisKv.get(k) : null),
+    set: async (k, v) => {
+      redisKv.set(k, String(v))
+      return 'OK'
+    },
+    del: async (...keys) => {
+      let n = 0
+      for (const k of keys) if (redisKv.delete(k)) n += 1
+      return n
+    },
+    pexpire: async () => 1,
+    publish: async () => 0,
+    quit: async () => 'OK',
+  }
+  rt.client.redisReady = true
+
+  const pgRows = new Map()
+  const pgQueries = []
+  const mockPgPool = {
+    query: async (sql, params = []) => {
+      pgQueries.push({ sql, params })
+      if (/INSERT INTO sticky_sessions/i.test(sql)) {
+        pgRows.set(params[0], {
+          key: params[0],
+          account_id: params[1],
+          vm_id: params[2],
+          session_id: params[3],
+          device_id: params[4],
+          bound_at: params[5],
+          expires_at: params[6],
+          hits: params[7],
+          generation: params[8],
+          slot_index: params[9],
+        })
+        return { rows: [], rowCount: 1 }
+      }
+      if (/SELECT \* FROM sticky_sessions WHERE key = ANY/i.test(sql)) {
+        const rows = []
+        for (const k of params[0] || []) {
+          if (pgRows.has(k)) rows.push(pgRows.get(k))
+        }
+        return { rows }
+      }
+      if (/SELECT \* FROM sticky_sessions WHERE key = \$1/i.test(sql)) {
+        const row = pgRows.get(params[0])
+        return { rows: row ? [row] : [] }
+      }
+      if (/DELETE FROM sticky_sessions WHERE key = \$1/i.test(sql)) {
+        const deleted = pgRows.delete(params[0]) ? 1 : 0
+        return { rows: [], rowCount: deleted }
+      }
+      if (/DELETE FROM sticky_sessions WHERE expires_at < \$1/i.test(sql)) {
+        let count = 0
+        for (const [k, r] of pgRows) {
+          if (r.expires_at < params[0]) {
+            pgRows.delete(k)
+            count += 1
+          }
+        }
+        return { rows: [], rowCount: count }
+      }
+      return { rows: [], rowCount: 0 }
+    },
+  }
+
+  const router = new StickyRouter({
+    dataDir: dir,
+    config: { sticky: { enabled: true, ttl_seconds: 3600 } },
+    pgPool: mockPgPool,
+  })
+  await router.flushPendingWrites()
+
+  let syncRepoCalls = 0
+  for (const method of ['get', 'upsert', 'remove', 'removeByAccount', 'purgeExpired', 'all']) {
+    const orig = router.repo[method].bind(router.repo)
+    router.repo[method] = (...a) => {
+      syncRepoCalls += 1
+      return orig(...a)
+    }
+  }
+
+  // 1. bind() updates L1 + Redis and persists asynchronously via pgPool
+  router.bind('sess:pg-1', { accountId: 'acc-pg', vmId: 'vm-pg', sessionId: 'out-pg', deviceId: 'dev-pg' })
+  await router.flushPendingWrites()
+  assert.equal(syncRepoCalls, 0, 'PG bind must never call sync StickyRepo')
+  assert.equal(pgRows.get('sess:pg-1')?.vm_id, 'vm-pg')
+  assert.equal(router.resolve('sess:pg-1')?.vmId, 'vm-pg')
+
+  // 2. Cold L1 + cold Redis -> prewarmKeys loads positive + negative hits via batched async pgPool
+  router._l1.clear()
+  router._l1Neg.clear()
+  redisKv.clear()
+  await router.prewarmKeys(['sess:pg-1', 'sess:missing-1'])
+  assert.equal(router.resolve('sess:pg-1')?.accountId, 'acc-pg')
+  assert.equal(router.resolve('sess:missing-1'), null)
+  assert.equal(syncRepoCalls, 0, 'PG prewarmKeys + resolve must never call sync StickyRepo')
+
+  // 3. clear() / unbind() removes L1 + Redis + async PG row
+  router.clear('sess:pg-1')
+  await router.flushPendingWrites()
+  assert.equal(router.resolve('sess:pg-1'), null)
+  assert.equal(pgRows.has('sess:pg-1'), false)
+  assert.equal(syncRepoCalls, 0, 'PG clear/unbind must never call sync StickyRepo')
+
+  // 4. purgeExpiredAsync() deletes expired rows via async pgPool
+  pgRows.set('sess:old', {
+    key: 'sess:old',
+    account_id: 'acc-old',
+    vm_id: 'vm-old',
+    bound_at: 1000,
+    expires_at: 2000,
+  })
+  const purged = await router.purgeExpiredAsync(Date.now())
+  assert.equal(purged, 1)
+  assert.equal(pgRows.has('sess:old'), false)
+  assert.equal(syncRepoCalls, 0, 'PG purgeExpiredAsync must never call sync StickyRepo')
+  router.db?.close?.()
+})
+
+test('StickyRouter PG mode statsAsync() & cached stats() eliminate sync DELETE and full-table repo.all()', async () => {
+  const dir = tmpDir('kin-sticky-pg-stats-')
+  const now = Date.now()
+  const pgRows = new Map([
+    [
+      'sess:a',
+      {
+        key: 'sess:a',
+        account_id: 'acc-1',
+        vm_id: 'vm-1',
+        session_id: 'out-a',
+        device_id: 'dev-1',
+        bound_at: now - 1000,
+        expires_at: now + 60_000,
+        hits: 7,
+        generation: 1,
+        slot_index: 0,
+      },
+    ],
+    [
+      'sess:b',
+      {
+        key: 'sess:b',
+        account_id: 'acc-2',
+        vm_id: 'vm-2',
+        session_id: 'out-b',
+        device_id: 'dev-2',
+        bound_at: now - 500,
+        expires_at: now + 60_000,
+        hits: 3,
+        generation: 1,
+        slot_index: 1,
+      },
+    ],
+    [
+      'sess:expired',
+      {
+        key: 'sess:expired',
+        account_id: 'acc-3',
+        vm_id: 'vm-3',
+        session_id: 'out-x',
+        device_id: null,
+        bound_at: 100,
+        expires_at: 200,
+        hits: 99,
+        generation: 1,
+        slot_index: null,
+      },
+    ],
+  ])
+
+  let aggQueries = 0
+  let rowQueries = 0
+  const mockPgPool = {
+    async query(sql, params = []) {
+      if (/DELETE FROM sticky_sessions/i.test(sql)) return { rows: [], rowCount: 0 }
+      if (/SELECT COUNT\(\*\)::bigint AS active_sessions/i.test(sql)) {
+        aggQueries += 1
+        const cutoff = Number(params[0]) || 0
+        let count = 0
+        let hits = 0
+        for (const r of pgRows.values()) {
+          if (r.expires_at == null || r.expires_at >= cutoff) {
+            count += 1
+            hits += Number(r.hits) || 0
+          }
+        }
+        return { rows: [{ active_sessions: String(count), total_hits: String(hits) }] }
+      }
+      if (/SELECT \*[\s\S]*FROM sticky_sessions[\s\S]*LIMIT \$2/i.test(sql)) {
+        rowQueries += 1
+        const cutoff = Number(params[0]) || 0
+        const limit = Number(params[1]) || 500
+        const rows = [...pgRows.values()].filter((r) => r.expires_at == null || r.expires_at >= cutoff).slice(0, limit)
+        return { rows }
+      }
+      return { rows: [], rowCount: 0 }
+    },
+  }
+
+  const router = new StickyRouter({
+    dataDir: dir,
+    config: { sticky: { enabled: true, ttl_seconds: 3600 } },
+    pgPool: mockPgPool,
+  })
+  await router.flushPendingWrites()
+
+  let syncAllCalls = 0
+  let syncPurgeCalls = 0
+  router.repo.all = () => {
+    syncAllCalls += 1
+    throw new Error('sync repo.all() must never run in PG mode')
+  }
+  router.repo.purgeExpired = () => {
+    syncPurgeCalls += 1
+    throw new Error('sync repo.purgeExpired() must never run in PG mode')
+  }
+
+  // 1. statsAsync({ includeSessions: false }) runs 1 aggregate COUNT/SUM query, 0 row scans, 0 sync calls
+  const s1 = await router.statsAsync({ includeSessions: false })
+  assert.equal(s1.active_sessions, 2)
+  assert.equal(s1.total_hits, 10)
+  assert.deepEqual(s1.sessions, {})
+  assert.equal(aggQueries, 1)
+  assert.equal(rowQueries, 0)
+  assert.equal(syncAllCalls, 0)
+  assert.equal(syncPurgeCalls, 0)
+
+  // 2. Repeated statsAsync() and sync stats() within 5s hit L1 cache with 0 PG queries & 0 sync calls
+  const s2 = await router.statsAsync({ includeSessions: false })
+  const s3 = router.stats({ includeSessions: false })
+  assert.equal(s2.active_sessions, 2)
+  assert.equal(s3.active_sessions, 2)
+  assert.equal(aggQueries, 1)
+  assert.equal(syncAllCalls, 0)
+
+  // 3. includeSessions: true fetches bounded session map without touching sync repo.all()
+  const full = await router.statsAsync({ includeSessions: true, bypass: true })
+  assert.equal(full.active_sessions, 2)
+  assert.equal(Object.keys(full.sessions).length, 2)
+  assert.equal(full.sessions['sess:a'].vm_id, 'vm-1')
+  assert.equal(rowQueries, 1)
+  assert.equal(syncAllCalls, 0)
+  router.db?.close?.()
+})
+
+test('StickyRouter.deleteByFilter purges SQLite & PG bindings and marks key for generation >= 2 purification', async () => {
+  const dir = tmpDir()
+  const r = new StickyRouter({ dataDir: dir, config: { sticky: { enabled: true, ttl_seconds: 300 } } })
+  r.bind('sess:purify-target', { accountId: 'acc-1', vmId: 'vm-1', sessionId: 'out-old-1' })
+  r.bind('sess:keep-other', { accountId: 'acc-2', vmId: 'vm-2', sessionId: 'out-keep-2' })
+  assert.equal(r.resolve('sess:purify-target')?.sessionId, 'out-old-1')
+
+  const deleted = await r.deleteByFilter({ session_id: 'purify-target' })
+  assert.equal(deleted, 1)
+  assert.equal(r.resolve('sess:purify-target'), null)
+  assert.equal(r.peekResetMarker('sess:purify-target'), true)
+  assert.equal(r.resolve('sess:keep-other')?.sessionId, 'out-keep-2')
+
+  // Even when re-bound onto the exact same VM after reset, generation starts at 2 (purified)
+  r.bind('sess:purify-target', { accountId: 'acc-1', vmId: 'vm-1', sessionId: 'out-fresh-1' }, { replaceSession: true })
+  const rebound = r.resolve('sess:purify-target')
+  assert.equal(rebound?.sessionId, 'out-fresh-1')
+  assert.equal(rebound?.generation, 2)
+  assert.equal(r.peekResetMarker('sess:purify-target'), false)
+  r.db?.close?.()
+
+  // PG mode parameterized DELETE RETURNING key
+  const pgDir = tmpDir()
+  const pgQueries = []
+  const pgRouter = new StickyRouter({
+    dataDir: pgDir,
+    config: { sticky: { enabled: true, ttl_seconds: 300 } },
+    pgPool: {
+      async query(sql, params = []) {
+        pgQueries.push({ sql, params })
+        if (/DELETE FROM sticky_sessions/i.test(sql)) {
+          return { rowCount: 1, rows: [{ key: 'sess:pg-reset-1' }] }
+        }
+        return { rowCount: 0, rows: [] }
+      },
+    },
+  })
+  await pgRouter.flushPendingWrites()
+  const pgDeleted = await pgRouter.deleteByFilter({ session_id: 'pg-reset-1', node_key: 'claude_vm:vm-9' })
+  assert.equal(pgDeleted, 1)
+  assert.equal(pgRouter.peekResetMarker('sess:pg-reset-1'), true)
+  assert.ok(pgQueries.some((q) => q.sql.includes('DELETE FROM sticky_sessions WHERE') && q.params.includes('vm-9')))
+  pgRouter.db?.close?.()
 })

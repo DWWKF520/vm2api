@@ -1,5 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef } from 'react'
-import { useInfiniteQuery } from '@tanstack/react-query'
+import {
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react'
+import { QueryClientContext, useInfiniteQuery } from '@tanstack/react-query'
 import type { UsageLogFilters, UsageLogRow } from '@/types/panel-usage-logs'
 import { ArrowUp, Loader2 } from 'lucide-react'
 import {
@@ -25,13 +32,85 @@ import {
   StatusBadge,
   ThinkingEffortDisplay,
 } from './log-cells'
-import { cacheWriteSplit, copyText, hasFastMode } from './log-display'
+import {
+  cacheWriteSplit,
+  copyText,
+  dedupeUsageLogs,
+  hasFastMode,
+  isCommittedFailure,
+  isInFlightLog,
+  logRowKey,
+  resolveLiveMeta,
+} from './log-display'
 import { ProviderCell } from './provider-chain-popover'
-import { usageLogsBatchQueryOptions } from './queries'
+import {
+  fetchUsageLogsPage,
+  mergeFirstUsageLogsPage,
+  usageLogsBatchQueryOptions,
+} from './queries'
 import { RelativeTime } from './relative-time'
 
 const ROW_HEIGHT = 52
 const SCROLL_TOP_THRESHOLD = 500
+const TIME_MODE_STORAGE_KEY = 'kin.logs.time-mode'
+
+function readTimeMode(): 'relative' | 'absolute' {
+  try {
+    return typeof localStorage !== 'undefined' &&
+      localStorage.getItem(TIME_MODE_STORAGE_KEY) === 'absolute'
+      ? 'absolute'
+      : 'relative'
+  } catch {
+    return 'relative'
+  }
+}
+
+type LiveTickListener = () => void
+const liveTickListeners = new Set<LiveTickListener>()
+let liveTickInterval: number | null = null
+
+// 单一 1s 心跳仅在存在在飞请求行时启动；无在飞请求时零定时器开销。
+function subscribeToLiveTick(listener: LiveTickListener): () => void {
+  liveTickListeners.add(listener)
+  if (liveTickInterval == null && typeof window !== 'undefined') {
+    liveTickInterval = window.setInterval(() => {
+      for (const fn of liveTickListeners) fn()
+    }, 1000)
+  }
+  return () => {
+    liveTickListeners.delete(listener)
+    if (liveTickListeners.size === 0 && liveTickInterval != null) {
+      window.clearInterval(liveTickInterval)
+      liveTickInterval = null
+    }
+  }
+}
+
+export function LiveElapsedDuration({
+  startedAtMs,
+  fallbackDurationMs,
+}: {
+  startedAtMs: number | null
+  fallbackDurationMs?: number | null
+}) {
+  const [now, setNow] = useState(() => Date.now())
+  const isActive = startedAtMs != null
+  useEffect(() => {
+    if (!isActive) return
+    return subscribeToLiveTick(() => setNow(Date.now()))
+  }, [isActive])
+  if (startedAtMs == null) {
+    return <span>{formatDuration(fallbackDurationMs)}</span>
+  }
+  return (
+    <span
+      data-live-elapsed='true'
+      className='text-sky-700 tabular-nums dark:text-sky-300'
+    >
+      {formatDuration(Math.max(0, now - startedAtMs))}
+    </span>
+  )
+}
 
 export type DetailTab = 'summary' | 'logic-trace' | 'performance' | 'raw'
 
@@ -108,12 +187,16 @@ function CostBadges({ row }: { row: UsageLogRow }) {
 function LogRow({
   row,
   hidden,
+  timeMode,
   onOpenDetail,
 }: {
   row: UsageLogRow
   hidden: (column: LogsTableColumn) => boolean
+  timeMode: 'relative' | 'absolute'
   onOpenDetail: OpenDetail
 }) {
+  const inFlight = isInFlightLog(row)
+  const live = inFlight ? resolveLiveMeta(row) : null
   const nonBilling = isNonBillingEndpoint(row.endpoint)
   const cache = cacheWriteSplit({
     total: row.cacheCreationInputTokens,
@@ -123,11 +206,29 @@ function LogRow({
   })
   const rate = calculateOutputRate(row.outputTokens, row.generationMs)
   const showRate = rate != null
+  const effectiveTtftMs = live?.ttftMs ?? row.ttftMs
+  const hidePendingTokens = inFlight && !row.inputTokens && !row.outputTokens
+  const hidePendingCache =
+    inFlight && !row.cacheCreationInputTokens && !row.cacheReadInputTokens
+  const committedFail = isCommittedFailure(row.statusCode, row.finalState)
+  const isErrorRow =
+    !inFlight &&
+    ((row.statusCode != null && row.statusCode >= 400) || committedFail)
+  const inlineError = isErrorRow ? row.errorLabel || row.errorCode : null
+  const toolContinuations = row.toolContinuations ?? []
+  const mergedToolNames = Array.from(
+    new Set(toolContinuations.flatMap((c) => c.tools).filter(Boolean))
+  )
+  const mergedToolDurationMs = toolContinuations.reduce(
+    (sum, c) =>
+      sum + (c.durationMs != null && c.durationMs > 0 ? c.durationMs : 0),
+    0
+  )
 
   return (
     <>
-      <div className='min-w-[56px] flex-[0.6] truncate pr-1.5 pl-3 font-mono text-xs'>
-        <RelativeTime date={row.createdAt} fallback='-' />
+      <div className='min-w-[68px] flex-[0.65] truncate pr-1.5 pl-3 font-mono text-xs'>
+        <RelativeTime date={row.createdAt} mode={timeMode} fallback='-' />
       </div>
       {hidden('user') ? null : (
         <div
@@ -226,53 +327,73 @@ function LogRow({
         </div>
       )}
       {hidden('tokens') ? null : (
-        <div className='min-w-[70px] flex-[0.7] px-1.5 text-right font-mono text-xs'>
-          <Tooltip delayDuration={250}>
-            <TooltipTrigger asChild>
-              <div className='flex cursor-help flex-col items-end leading-tight tabular-nums'>
-                <span>{formatTokenAmount(row.inputTokens)}</span>
-                <span className='text-muted-foreground'>
-                  {formatTokenAmount(row.outputTokens)}
-                </span>
-              </div>
-            </TooltipTrigger>
-            <TooltipContent align='end' className='space-y-1 text-xs'>
-              <div>输入: {formatTokenAmount(row.inputTokens)}</div>
-              <div>输出: {formatTokenAmount(row.outputTokens)}</div>
-            </TooltipContent>
-          </Tooltip>
+        <div className='min-w-[74px] flex-[0.7] px-1.5 text-right font-mono text-xs'>
+          {hidePendingTokens ? (
+            <span className='text-muted-foreground'>-</span>
+          ) : (
+            <Tooltip delayDuration={250}>
+              <TooltipTrigger asChild>
+                <div className='flex cursor-help flex-col items-end leading-tight tabular-nums'>
+                  <span>
+                    <span className='mr-0.5 text-[10px] text-muted-foreground/75'>
+                      ↑
+                    </span>
+                    {formatTokenAmount(row.inputTokens)}
+                  </span>
+                  <span className='text-muted-foreground'>
+                    <span className='mr-0.5 text-[10px] opacity-75'>↓</span>
+                    {formatTokenAmount(row.outputTokens)}
+                  </span>
+                </div>
+              </TooltipTrigger>
+              <TooltipContent align='end' className='space-y-1 text-xs'>
+                <div>输入: {formatTokenAmount(row.inputTokens)}</div>
+                <div>输出: {formatTokenAmount(row.outputTokens)}</div>
+              </TooltipContent>
+            </Tooltip>
+          )}
         </div>
       )}
       {hidden('cache') ? null : (
-        <div className='min-w-[70px] flex-[0.8] px-1.5 text-right font-mono text-xs'>
-          <Tooltip delayDuration={250}>
-            <TooltipTrigger asChild>
-              <div className='flex cursor-help flex-col items-end leading-tight tabular-nums'>
-                <div className='flex w-full items-center gap-1'>
-                  {row.cacheTtlApplied ? (
-                    <Badge variant='outline' className={TTL_BADGE}>
-                      {row.cacheTtlApplied}
-                    </Badge>
-                  ) : null}
-                  <span className='ml-auto'>
-                    {formatTokenAmount(row.cacheCreationInputTokens)}
+        <div className='min-w-[78px] flex-[0.8] px-1.5 text-right font-mono text-xs'>
+          {hidePendingCache ? (
+            <span className='text-muted-foreground'>-</span>
+          ) : (
+            <Tooltip delayDuration={250}>
+              <TooltipTrigger asChild>
+                <div className='flex cursor-help flex-col items-end leading-tight tabular-nums'>
+                  <div className='flex w-full items-center gap-1'>
+                    {row.cacheTtlApplied ? (
+                      <Badge variant='outline' className={TTL_BADGE}>
+                        {row.cacheTtlApplied}
+                      </Badge>
+                    ) : null}
+                    <span className='ml-auto'>
+                      <span className='mr-0.5 font-sans text-[10px] text-muted-foreground/75'>
+                        写
+                      </span>
+                      {formatTokenAmount(row.cacheCreationInputTokens ?? 0)}
+                    </span>
+                  </div>
+                  <span className='text-muted-foreground'>
+                    <span className='mr-0.5 font-sans text-[10px] opacity-75'>
+                      读
+                    </span>
+                    {formatTokenAmount(row.cacheReadInputTokens)}
                   </span>
                 </div>
-                <span className='text-muted-foreground'>
+              </TooltipTrigger>
+              <TooltipContent align='end' className='space-y-1 text-xs'>
+                <div className='font-medium'>缓存写入</div>
+                <div className='pl-2'>5m: {formatTokenAmount(cache.fiveM)}</div>
+                <div className='pl-2'>1h: {formatTokenAmount(cache.oneH)}</div>
+                <div className='mt-1 font-medium'>缓存读取</div>
+                <div className='pl-2'>
                   {formatTokenAmount(row.cacheReadInputTokens)}
-                </span>
-              </div>
-            </TooltipTrigger>
-            <TooltipContent align='end' className='space-y-1 text-xs'>
-              <div className='font-medium'>缓存写入</div>
-              <div className='pl-2'>5m: {formatTokenAmount(cache.fiveM)}</div>
-              <div className='pl-2'>1h: {formatTokenAmount(cache.oneH)}</div>
-              <div className='mt-1 font-medium'>缓存读取</div>
-              <div className='pl-2'>
-                {formatTokenAmount(row.cacheReadInputTokens)}
-              </div>
-            </TooltipContent>
-          </Tooltip>
+                </div>
+              </TooltipContent>
+            </Tooltip>
+          )}
         </div>
       )}
       {hidden('cost') ? null : (
@@ -295,30 +416,52 @@ function LogRow({
         </div>
       )}
       {hidden('performance') ? null : (
-        <div className='min-w-[80px] flex-[0.8] px-1.5 text-right font-mono text-xs'>
+        <div className='min-w-[92px] flex-[0.85] px-1.5 text-right font-mono text-xs'>
           <Tooltip delayDuration={250}>
             <TooltipTrigger asChild>
-              <div className='flex cursor-help flex-col items-end'>
-                <span>{formatDuration(row.durationMs)}</span>
-                {row.ttftMs != null && row.ttftMs > 0 ? (
-                  <span className='text-[10px] text-muted-foreground'>
-                    TTFT {formatDuration(row.ttftMs)}
-                  </span>
-                ) : null}
-                {showRate ? (
-                  <span className='text-[10px] text-muted-foreground'>
-                    {rate.toFixed(0)} tok/s
+              <div className='flex cursor-help flex-col items-end leading-tight tabular-nums'>
+                {inFlight && live?.startedAtMs != null ? (
+                  <LiveElapsedDuration
+                    startedAtMs={live.startedAtMs}
+                    fallbackDurationMs={row.durationMs}
+                  />
+                ) : (
+                  <span>{formatDuration(row.durationMs)}</span>
+                )}
+                {(effectiveTtftMs != null && effectiveTtftMs > 0) ||
+                showRate ? (
+                  <span className='truncate text-[11px] text-muted-foreground'>
+                    {[
+                      effectiveTtftMs != null && effectiveTtftMs > 0
+                        ? `TTFT ${formatDuration(effectiveTtftMs)}`
+                        : null,
+                      showRate ? `${rate.toFixed(0)} t/s` : null,
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')}
                   </span>
                 ) : null}
               </div>
             </TooltipTrigger>
             <TooltipContent align='end' className='space-y-1 text-xs'>
-              <div>总耗时: {formatDuration(row.durationMs)}</div>
+              <div>
+                {inFlight ? '已耗时' : '总耗时'}:{' '}
+                {inFlight && live?.startedAtMs != null ? (
+                  <LiveElapsedDuration
+                    startedAtMs={live.startedAtMs}
+                    fallbackDurationMs={row.durationMs}
+                  />
+                ) : (
+                  formatDuration(row.durationMs)
+                )}
+              </div>
               {row.firstByteMs != null ? (
                 <div>首字节时间（TTFB）: {formatDuration(row.firstByteMs)}</div>
               ) : null}
-              {row.ttftMs != null ? (
-                <div>首 Token 时间（TTFT）: {formatDuration(row.ttftMs)}</div>
+              {effectiveTtftMs != null ? (
+                <div>
+                  首 Token 时间（TTFT）: {formatDuration(effectiveTtftMs)}
+                </div>
               ) : null}
               {row.generationMs != null && row.generationMs > 0 ? (
                 <div>
@@ -330,18 +473,66 @@ function LogRow({
           </Tooltip>
         </div>
       )}
-      <div className='min-w-[70px] flex-[0.7] truncate pr-3 pl-1.5'>
+      <div className='min-w-[96px] flex-[0.95] truncate pr-3 pl-1.5'>
         <Button
           type='button'
           variant='ghost'
-          className='h-auto p-0 font-normal hover:bg-transparent'
+          className='h-auto max-w-full p-0 font-normal hover:bg-transparent'
           onClick={() => onOpenDetail(row)}
         >
-          <StatusBadge
-            statusCode={row.statusCode}
-            finalState={row.finalState}
-            errorCode={row.errorCode}
-          />
+          <span className='flex max-w-full items-center gap-1.5'>
+            <StatusBadge
+              statusCode={row.statusCode}
+              finalState={row.finalState}
+              errorCode={row.errorCode}
+              errorLabel={row.errorLabel}
+              inFlight={inFlight}
+              livePhase={live?.phase}
+              attemptCount={live?.attemptCount}
+            />
+            {inlineError ? (
+              <span
+                className='min-w-0 truncate text-[11px] font-medium text-muted-foreground'
+                title={inlineError}
+              >
+                {inlineError}
+              </span>
+            ) : toolContinuations.length > 0 ? (
+              <Tooltip delayDuration={250}>
+                <TooltipTrigger asChild>
+                  <Badge
+                    variant='outline'
+                    data-slot='tool-continuations-badge'
+                    className='shrink-0 cursor-pointer border-cyan-300 bg-cyan-50 px-1.5 py-0 text-[10px] leading-tight text-cyan-800 hover:bg-cyan-100 dark:border-cyan-800 dark:bg-cyan-950/30 dark:text-cyan-300 dark:hover:bg-cyan-950/50'
+                    onClick={(event) => {
+                      event.stopPropagation()
+                      onOpenDetail(row, { tab: 'logic-trace' })
+                    }}
+                  >
+                    工具续接 ×{toolContinuations.length}
+                  </Badge>
+                </TooltipTrigger>
+                <TooltipContent
+                  side='bottom'
+                  className='max-w-xs space-y-1 text-xs'
+                >
+                  <div className='font-medium'>
+                    已合并 {toolContinuations.length} 次零 Token 工具调用
+                  </div>
+                  {mergedToolNames.length > 0 ? (
+                    <div className='font-mono text-[11px] text-muted-foreground'>
+                      工具: {mergedToolNames.join(', ')}
+                    </div>
+                  ) : null}
+                  {mergedToolDurationMs > 0 ? (
+                    <div className='text-muted-foreground'>
+                      续接耗时: {formatDuration(mergedToolDurationMs)}
+                    </div>
+                  ) : null}
+                </TooltipContent>
+              </Tooltip>
+            ) : null}
+          </span>
         </Button>
       </div>
     </>
@@ -372,19 +563,34 @@ export function VirtualizedLogsTable({
   onOpenDetail: OpenDetail
 }) {
   const scrolledDownRef = useRef(false)
-  const query = useInfiniteQuery(
-    usageLogsBatchQueryOptions({
-      filters,
-      pollMs: autoRefreshIntervalMs,
-      shouldPoll: () => autoRefreshEnabled && !scrolledDownRef.current,
-    })
+  const [timeMode, setTimeMode] = useState<'relative' | 'absolute'>(
+    readTimeMode
   )
+  const toggleTimeMode = () => {
+    setTimeMode((prev) => {
+      const next = prev === 'relative' ? 'absolute' : 'relative'
+      try {
+        localStorage.setItem(TIME_MODE_STORAGE_KEY, next)
+      } catch {
+        // noop
+      }
+      return next
+    })
+  }
+  const queryClient = useContext(QueryClientContext)
+  const batchQueryOptions = usageLogsBatchQueryOptions({
+    filters,
+    pollMs: autoRefreshIntervalMs,
+    shouldPoll: () => autoRefreshEnabled && !scrolledDownRef.current,
+  })
+  const query = useInfiniteQuery(batchQueryOptions)
   const { data, fetchNextPage, hasNextPage, isFetchingNextPage } = query
   const allLogs = useMemo(
-    () => data?.pages.flatMap((page) => page.logs) ?? [],
+    () => dedupeUsageLogs(data?.pages.flatMap((page) => page.logs) ?? []),
     [data]
   )
   const pages = data?.pages
+  const pageCount = pages?.length ?? 0
   const lastPageEmpty =
     !!pages?.length && pages[pages.length - 1].logs.length === 0
 
@@ -405,7 +611,10 @@ export function VirtualizedLogsTable({
     overscan: 10,
     loadMoreThreshold: 5,
     scrollTopThreshold: SCROLL_TOP_THRESHOLD,
-    getItemKey: (index) => allLogs[index]?.id ?? `loader-${index}`,
+    getItemKey: (index) => {
+      const row = allLogs[index]
+      return (row && logRowKey(row)) || `loader-${index}`
+    },
   })
   scrolledDownRef.current = showScrollToTop
 
@@ -417,6 +626,64 @@ export function VirtualizedLogsTable({
   }, [lastPageEmpty, hasNextPage, isFetchingNextPage, fetchNextPage])
 
   const filtersKey = JSON.stringify(filters)
+  const filtersRef = useRef(filters)
+  filtersRef.current = filters
+  const queryKeyRef = useRef(batchQueryOptions.queryKey)
+  queryKeyRef.current = batchQueryOptions.queryKey
+
+  // 已加载多页（pages.length > 1）但用户滚回顶部时，仅后台静默拉取第 1 页并原地合并，
+  // 彻底避免每次轮询串行重拉所有历史页造成 PG 查询放大。
+  useEffect(() => {
+    if (
+      !queryClient ||
+      !autoRefreshEnabled ||
+      showScrollToTop ||
+      pageCount <= 1 ||
+      !(autoRefreshIntervalMs > 0)
+    ) {
+      return
+    }
+    let cancelled = false
+    let refreshing = false
+    const timer = window.setInterval(() => {
+      if (cancelled || refreshing || scrolledDownRef.current) return
+      if (
+        typeof document !== 'undefined' &&
+        document.visibilityState === 'hidden'
+      ) {
+        return
+      }
+      const state = queryClient.getQueryState(queryKeyRef.current)
+      if (state && state.fetchStatus !== 'idle') return
+      refreshing = true
+      const targetKey = queryKeyRef.current
+      void fetchUsageLogsPage(filtersRef.current, null)
+        .then((freshFirstPage) => {
+          if (cancelled) return
+          queryClient.setQueryData(targetKey, (prev) =>
+            mergeFirstUsageLogsPage(prev, freshFirstPage)
+          )
+        })
+        .catch(() => {
+          // 静默刷新失败不打断浏览，下个周期重试。
+        })
+        .finally(() => {
+          refreshing = false
+        })
+    }, autoRefreshIntervalMs)
+    return () => {
+      cancelled = true
+      window.clearInterval(timer)
+    }
+  }, [
+    queryClient,
+    autoRefreshEnabled,
+    showScrollToTop,
+    pageCount,
+    autoRefreshIntervalMs,
+    filtersKey,
+  ])
+
   const resetRef = useRef(resetScrollPosition)
   resetRef.current = resetScrollPosition
   useEffect(() => {
@@ -490,9 +757,20 @@ export function VirtualizedLogsTable({
           {/* Same scrollbar gutter as the body below so flex columns resolve to the same widths. */}
           <div className='sticky top-0 z-10 [scrollbar-gutter:stable] overflow-y-hidden border-b bg-muted/30'>
             <div className='flex h-8 items-center text-[11px] font-medium tracking-wide text-muted-foreground/80'>
-              <HeadCell className='min-w-[56px] flex-[0.6] pr-1.5 pl-3'>
-                时间
-              </HeadCell>
+              <div className='min-w-[68px] flex-[0.65] truncate pr-1.5 pl-3'>
+                <button
+                  type='button'
+                  onClick={toggleTimeMode}
+                  title={
+                    timeMode === 'relative'
+                      ? '当前相对时间，点击切换为精确时刻 (HH:mm:ss)'
+                      : '当前精确时刻，点击切换为相对时间'
+                  }
+                  className='cursor-pointer hover:text-foreground'
+                >
+                  {timeMode === 'absolute' ? '时刻' : '时间'}
+                </button>
+              </div>
               {isHidden('user') ? null : (
                 <HeadCell className='min-w-[50px] flex-[0.8]'>用户</HeadCell>
               )}
@@ -523,12 +801,12 @@ export function VirtualizedLogsTable({
                 </HeadCell>
               )}
               {isHidden('tokens') ? null : (
-                <HeadCell className='min-w-[70px] flex-[0.7] text-right'>
+                <HeadCell className='min-w-[74px] flex-[0.7] text-right'>
                   Tokens
                 </HeadCell>
               )}
               {isHidden('cache') ? null : (
-                <HeadCell className='min-w-[70px] flex-[0.8] text-right'>
+                <HeadCell className='min-w-[78px] flex-[0.8] text-right'>
                   缓存
                 </HeadCell>
               )}
@@ -538,11 +816,11 @@ export function VirtualizedLogsTable({
                 </HeadCell>
               )}
               {isHidden('performance') ? null : (
-                <HeadCell className='min-w-[80px] flex-[0.8] text-right'>
+                <HeadCell className='min-w-[92px] flex-[0.85] text-right'>
                   性能
                 </HeadCell>
               )}
-              <HeadCell className='min-w-[70px] flex-[0.7] pr-3 pl-1.5'>
+              <HeadCell className='min-w-[96px] flex-[0.95] pr-3 pl-1.5'>
                 状态
               </HeadCell>
             </div>
@@ -583,15 +861,38 @@ export function VirtualizedLogsTable({
                     </div>
                   )
                 }
+                const rowKey = logRowKey(row) || `row-${virtualRow.index}`
+                const inFlight = isInFlightLog(row)
+                const committedFail = isCommittedFailure(
+                  row.statusCode,
+                  row.finalState
+                )
+                const isFatalError =
+                  !inFlight && row.statusCode != null && row.statusCode >= 500
+                const isWarnError =
+                  !inFlight &&
+                  !isFatalError &&
+                  ((row.statusCode != null && row.statusCode >= 400) ||
+                    committedFail)
                 return (
                   <div
-                    key={row.id}
+                    key={rowKey}
                     style={style}
                     role='button'
                     tabIndex={0}
+                    data-in-flight={inFlight ? 'true' : undefined}
+                    data-error-row={
+                      isFatalError ? '5xx' : isWarnError ? 'warn' : undefined
+                    }
                     className={cn(
                       'flex cursor-pointer items-center border-b border-border/40 text-sm transition-colors outline-none hover:bg-accent/50 focus-visible:bg-accent/50',
-                      isNonBillingEndpoint(row.endpoint) &&
+                      inFlight && 'bg-sky-50/40 dark:bg-sky-950/20',
+                      isFatalError && 'bg-[color:var(--status-bad-bg)]/35',
+                      isWarnError && 'bg-[color:var(--status-warn-bg)]/35',
+                      !inFlight &&
+                        !isFatalError &&
+                        !isWarnError &&
+                        isNonBillingEndpoint(row.endpoint) &&
                         'bg-muted/30 text-muted-foreground dark:bg-muted/15'
                     )}
                     onClick={(event) => {
@@ -612,6 +913,7 @@ export function VirtualizedLogsTable({
                     <LogRow
                       row={row}
                       hidden={isHidden}
+                      timeMode={timeMode}
                       onOpenDetail={onOpenDetail}
                     />
                   </div>

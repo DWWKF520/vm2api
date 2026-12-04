@@ -65,6 +65,8 @@ export function createPgPool(pgConfig, { maxOverride } = {}) {
     max: maxOverride ?? pgConfig.asyncPoolMax ?? pgConfig.max ?? 12,
     idleTimeoutMillis: pgConfig.idleTimeoutMillis ?? 30_000,
     connectionTimeoutMillis: pgConfig.connectionTimeoutMillis ?? 10_000,
+    keepAlive: pgConfig.keepAlive !== false,
+    keepAliveInitialDelayMillis: pgConfig.keepAliveInitialDelayMillis ?? 30_000,
     application_name: pgConfig.application_name || 'vm2api',
     allowExitOnIdle: pgConfig.allowExitOnIdle !== false,
     types: buildCustomTypes(),
@@ -72,6 +74,11 @@ export function createPgPool(pgConfig, { maxOverride } = {}) {
 
   if (pgConfig.statementTimeoutMs > 0) {
     poolOpts.statement_timeout = pgConfig.statementTimeoutMs
+  }
+
+  const idleTxTimeoutMs = pgConfig.idleInTransactionSessionTimeoutMs ?? 30_000
+  if (idleTxTimeoutMs > 0) {
+    poolOpts.idle_in_transaction_session_timeout = idleTxTimeoutMs
   }
 
   const pool = new Pool(poolOpts)
@@ -109,23 +116,5 @@ export function getPgPoolStats(pool) {
     waiting: pool.waitingCount,
     active: Math.max(0, pool.totalCount - pool.idleCount),
     max: pool.options?.max ?? null,
-  }
-}
-
-/** Execute an async callback inside a PostgreSQL transaction on a dedicated client. */
-export async function withPgTransaction(pool, fn) {
-  const client = await pool.connect()
-  try {
-    await client.query('BEGIN')
-    const result = await fn(client)
-    await client.query('COMMIT')
-    return result
-  } catch (err) {
-    try {
-      await client.query('ROLLBACK')
-    } catch {}
-    throw err
-  } finally {
-    client.release()
   }
 }

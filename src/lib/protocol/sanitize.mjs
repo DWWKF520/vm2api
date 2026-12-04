@@ -331,6 +331,7 @@ export function sanitizeAnthropicBody(
     out.system = (list ? out.system : [out.system]).map((value, index) => {
       const source = canonicalSystemBlock(value, list ? `system[${index}]` : 'system')
       const block = { type: 'text', text: source.text }
+      if (source.citations !== undefined) block.citations = source.citations
       if (source.cache_control) block.cache_control = source.cache_control
       onSystemBlock?.(block, index)
       return block
@@ -351,6 +352,7 @@ export function sanitizeAnthropicBody(
     normalizeAnthropicMessages(out, { preserveConsecutiveUser })
     stripIllegalBodyContentFields(out)
   }
+  out = ensureCompactionContextManagement(out)
 
   if (Array.isArray(out.tools) && out.tools.length === 0) delete out.tools
   // max_tokens is caller-owned: an omitted value stays omitted, an explicit one
@@ -413,6 +415,28 @@ export function normalizeAnthropicMessages(
         if (effort) trailingEmptyEffort = effort
         continue
       }
+      if (!seenUser && keepMidConversationSystem) {
+        const split = splitLeadingSystemProtocolMessage(message)
+        if (split.hasProtocolBlocks) {
+          if (split.textBlocks.length) {
+            appendLiftedSystemMessage(systemParts, mapped, { ...message, content: split.textBlocks })
+          }
+          if (effort) {
+            liftedContentEffort = null
+            trailingEmptyEffort = null
+          }
+          mapped.push(keptAnthropicMessage({ ...message, content: split.remainingBlocks }, 'system'))
+          continue
+        }
+        if (message.clear_at != null) {
+          if (effort) {
+            liftedContentEffort = null
+            trailingEmptyEffort = null
+          }
+          mapped.push(keptAnthropicMessage(message, 'system'))
+          continue
+        }
+      }
       if (!seenUser || !keepMidConversationSystem) {
         appendLiftedSystemMessage(systemParts, mapped, message)
         if (effort) liftedContentEffort = effort
@@ -433,11 +457,14 @@ export function normalizeAnthropicMessages(
   }
 
   const merged = mergeConsecutiveAnthropicMessages(mapped, { preserveConsecutiveUser })
-  if (merged.length && merged[0].role !== 'user' && !isEmptyEffortControl(merged[0])) {
+  if (merged.length && merged[0].role !== 'user' && !isLeadingSystemControl(merged[0])) {
     merged.unshift({ role: 'user', content: '.' })
   }
 
   body.messages = merged
+  if (messagesContainCompactionBlock(body.messages) && !hasCompactionStrategyEdit(body.context_management)) {
+    body.context_management = ensureCompactionContextManagement(body).context_management
+  }
   repairAutoModeReminders(body)
   if (systemParts.length) body.system = appendSystemParts(body.system, systemParts)
   if (!keepMessageEffort && (trailingEmptyEffort || liftedContentEffort)) {
@@ -504,6 +531,40 @@ function messageOutputConfigEffort(message) {
   return typeof effort === 'string' && effort.trim() ? effort : null
 }
 
+const SYSTEM_PROTOCOL_CONTROL_BLOCK_TYPES = new Set(['tool_addition', 'tool_removal', 'tool_reference'])
+
+function isSystemProtocolControlBlock(block) {
+  return Boolean(block && typeof block === 'object' && SYSTEM_PROTOCOL_CONTROL_BLOCK_TYPES.has(block.type))
+}
+
+function isLiftableSystemTextBlock(part) {
+  if (typeof part === 'string') return true
+  if (!part || typeof part !== 'object') return false
+  return (
+    typeof part.text === 'string' && (part.type == null || ['text', 'input_text', 'output_text'].includes(part.type))
+  )
+}
+
+function splitLeadingSystemProtocolMessage(message) {
+  const content = message?.content
+  if (!Array.isArray(content)) {
+    return { hasProtocolBlocks: false, textBlocks: [], remainingBlocks: [] }
+  }
+  const textBlocks = []
+  const remainingBlocks = []
+  let hasProtocolBlocks = false
+  for (const part of content) {
+    if (part == null) continue
+    if (isLiftableSystemTextBlock(part)) {
+      textBlocks.push(part)
+    } else {
+      if (isSystemProtocolControlBlock(part)) hasProtocolBlocks = true
+      remainingBlocks.push(part)
+    }
+  }
+  return { hasProtocolBlocks, textBlocks, remainingBlocks }
+}
+
 function isEmptyEffortControl(message) {
   const role = String(message?.role || '')
     .trim()
@@ -513,6 +574,16 @@ function isEmptyEffortControl(message) {
     anthropicContentIsEmpty(message?.content) &&
     !!messageOutputConfigEffort(message)
   )
+}
+
+function isLeadingSystemControl(message) {
+  if (isEmptyEffortControl(message)) return true
+  const role = String(message?.role || '')
+    .trim()
+    .toLowerCase()
+  if (role !== 'system' && role !== 'developer') return false
+  if (message?.clear_at != null && !anthropicContentIsEmpty(message?.content)) return true
+  return Array.isArray(message?.content) && message.content.some(isSystemProtocolControlBlock)
 }
 
 /**
@@ -577,6 +648,51 @@ export function dropEmptySystemControlTurns(body) {
   return out
 }
 
+export const DEFAULT_COMPACTION_EDIT = Object.freeze({ type: 'compact_20260112' })
+
+export function messagesContainCompactionBlock(messages) {
+  if (!Array.isArray(messages)) return false
+  for (const message of messages) {
+    if (!Array.isArray(message?.content)) continue
+    for (const block of message.content) {
+      if (block && typeof block === 'object' && block.type === 'compaction') return true
+    }
+  }
+  return false
+}
+
+export function hasCompactionStrategyEdit(contextManagement) {
+  if (!contextManagement || typeof contextManagement !== 'object' || Array.isArray(contextManagement)) return false
+  if (!Array.isArray(contextManagement.edits)) return false
+  return contextManagement.edits.some(
+    (edit) => edit && typeof edit === 'object' && typeof edit.type === 'string' && edit.type.startsWith('compact_'),
+  )
+}
+
+/**
+ * Anthropic rejects any request whose `messages[]` carry a `compaction` block
+ * unless `context_management.edits` includes a matching `compact_*` strategy
+ * (e.g. after prepending a synthetic `user` turn before a leading compacted
+ * `assistant` turn). Preserves any existing `compact_*` strategy verbatim.
+ */
+export function ensureCompactionContextManagement(body) {
+  if (!body || typeof body !== 'object') return body
+  if (!messagesContainCompactionBlock(body.messages)) return body
+  if (hasCompactionStrategyEdit(body.context_management)) return body
+  const base =
+    body.context_management && typeof body.context_management === 'object' && !Array.isArray(body.context_management)
+      ? body.context_management
+      : {}
+  const existingEdits = Array.isArray(base.edits) ? base.edits : []
+  return {
+    ...body,
+    context_management: {
+      ...base,
+      edits: [...existingEdits, { ...DEFAULT_COMPACTION_EDIT }],
+    },
+  }
+}
+
 /** `output_config` / `clear_at` are per-turn controls, not content. */
 export function messageHasTurnControls(message) {
   if (!message || typeof message !== 'object') return false
@@ -597,7 +713,10 @@ export function anthropicContentIsEmpty(content) {
   })
 }
 
-export function mergeConsecutiveAnthropicMessages(messages, { preserveConsecutiveUser = false } = {}) {
+export function mergeConsecutiveAnthropicMessages(
+  messages,
+  { preserveConsecutiveUser = false, preserveConsecutiveSystem = false } = {},
+) {
   const out = []
   for (const message of messages) {
     const last = out[out.length - 1]
@@ -605,6 +724,7 @@ export function mergeConsecutiveAnthropicMessages(messages, { preserveConsecutiv
       !last ||
       last.role !== message.role ||
       (preserveConsecutiveUser && message.role === 'user') ||
+      (preserveConsecutiveSystem && (message.role === 'system' || message.role === 'developer')) ||
       messageHasTurnControls(last) ||
       messageHasTurnControls(message)
     ) {

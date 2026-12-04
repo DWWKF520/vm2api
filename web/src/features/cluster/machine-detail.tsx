@@ -3,6 +3,7 @@ import type { Vm } from '@/types/panel-vm'
 import type { PanelUser } from '@/types/panel-users'
 import { fmtUsd } from '@/lib/format'
 import { cn } from '@/lib/utils'
+import { slotDisplayTitle } from '@/lib/vm-kind'
 import { proxyHostLabel } from '@/lib/vm-status'
 import { Button } from '@/components/ui/button'
 import {
@@ -276,7 +277,7 @@ function SlotTable({
                       : vm.name || vm.id
                   }
                 >
-                  {vm.name || vm.id}
+                  {slotDisplayTitle(vm)}
                 </Link>
                 <ActiveVmBadge vm={vm} />
               </div>
@@ -317,11 +318,13 @@ function SlotTable({
                   <Button
                     variant='ghost'
                     size='sm'
-                    disabled={!vm.node_id || vm.runtime_type !== 'kvm'}
+                    disabled={vm.runtime_type !== 'kvm'}
                     title={
-                      !vm.node_id || vm.runtime_type !== 'kvm'
-                        ? '首版仅支持远程 Linux KVM 槽'
-                        : '迁移到其他节点，或在原节点扩内存'
+                      vm.runtime_type !== 'kvm'
+                        ? '仅支持 KVM 槽'
+                        : vm.node_id
+                          ? '迁移到其他节点，或在原节点扩内存'
+                          : '本机槽原地扩内存'
                     }
                     onClick={() => onMigrate(vm)}
                   >

@@ -1,19 +1,36 @@
-import type { ProviderChainItem } from '@/types/panel-usage-logs'
+import type { ProviderChainItem, UsageLogRow } from '@/types/panel-usage-logs'
 import { describe, expect, it } from 'vitest'
+import { ERROR_CLASS_TONE, errorClassTone } from '@/lib/log-tone'
 import {
   queueWaitMs,
   cacheCostSplit,
   cacheWriteSplit,
+  chainItemName,
   chainItemStatus,
+  dedupeUsageLogs,
   finalChainItem,
+  finalProviderName,
   formatShortDistance,
+  isGeminiTierEquivalentModel,
+  isInFlightLog,
   latencySegments,
+  livePhaseBadgeClass,
+  livePhaseLabel,
+  liveProviderName,
+  logRowKey,
+  providerDotClass,
+  resolveLiveMeta,
   resolveModelAuditDisplay,
   segmentWidth,
+  selectionReasonLabel,
+  slotCodeFromLog,
   statusBadgeClass,
   statusBadgeTooltip,
+  stopReasonLabel,
+  terminalStateLabel,
   thinkingEffortBadgeClass,
   unitPricePerMillion,
+  viaLabel,
 } from './log-display'
 import {
   activeFilterCount,
@@ -279,6 +296,56 @@ describe('display helpers', () => {
     expect(audit.hasRedirect).toBe(true)
     expect(audit.secondaryActualModel).toBe('claude-z')
   })
+
+  it('treats Gemini thinking-tier suffix vs bare upstream modelVersion as matching', () => {
+    const bareEcho = resolveModelAuditDisplay({
+      originalModel: 'gemini-4-neon-high',
+      model: 'gemini-4-neon-high',
+      actualResponseModel: 'gemini-4-neon',
+    })
+    expect(bareEcho.primaryBillingModel).toBe('gemini-4-neon-high')
+    expect(bareEcho.hasRedirect).toBe(false)
+    expect(bareEcho.hasActualMismatch).toBe(false)
+    expect(bareEcho.secondaryActualModel).toBeNull()
+
+    const parenEcho = resolveModelAuditDisplay({
+      originalModel: 'gemini-4-neon(high)[1m]',
+      model: 'gemini-4-neon-high',
+      actualResponseModel: 'gemini-4-neon',
+    })
+    expect(parenEcho.hasRedirect).toBe(false)
+    expect(parenEcho.hasActualMismatch).toBe(false)
+
+    expect(
+      isGeminiTierEquivalentModel('gemini-2.5-pro-thinking', 'gemini-2.5-pro')
+    ).toBe(true)
+    expect(
+      isGeminiTierEquivalentModel(
+        'models/gemini-4-neon-medium',
+        'gemini-4-neon'
+      )
+    ).toBe(true)
+
+    const tierDowngrade = resolveModelAuditDisplay({
+      originalModel: 'gemini-4-neon-high',
+      model: 'gemini-4-neon-high',
+      actualResponseModel: 'gemini-4-neon-low',
+    })
+    expect(tierDowngrade.hasActualMismatch).toBe(true)
+    expect(tierDowngrade.secondaryActualModel).toBe('gemini-4-neon-low')
+
+    const crossModel = resolveModelAuditDisplay({
+      originalModel: 'gemini-4-hydrogen-high',
+      model: 'gemini-4-hydrogen-high',
+      actualResponseModel: 'gemini-4-neon',
+    })
+    expect(crossModel.hasActualMismatch).toBe(true)
+    expect(crossModel.secondaryActualModel).toBe('gemini-4-neon')
+
+    expect(
+      isGeminiTierEquivalentModel('gemini-3.1-pro-preview', 'gemini-3.1-pro')
+    ).toBe(false)
+  })
 })
 
 describe('logs search', () => {
@@ -369,5 +436,186 @@ describe('failedOnly filter search & query serialization (#1213)', () => {
     const qs = usageLogFiltersQuery(filtersToApi(filters, []))
     expect(qs.get('failed_only')).toBe('1')
     expect(qs.get('status_code')).toBe('200')
+  })
+})
+
+describe('in-flight log helpers and stable row key', () => {
+  it('keeps the same row key when transitioning from Redis temp id to PG id', () => {
+    const inFlightKey = logRowKey({ id: '0', requestId: 'req_abc123' })
+    const livePrefixKey = logRowKey({
+      id: 'live_req_abc123',
+      requestId: 'req_abc123',
+    })
+    const persistedKey = logRowKey({
+      id: 'log_9f8e7d6c5b4a',
+      requestId: 'req_abc123',
+    })
+    expect(inFlightKey).toBe('req:req_abc123')
+    expect(livePrefixKey).toBe(inFlightKey)
+    expect(persistedKey).toBe(inFlightKey)
+    expect(logRowKey({ id: 'log_legacy_1', requestId: null })).toBe(
+      'id:log_legacy_1'
+    )
+  })
+
+  it('detects in-flight rows via in_flight flag or statusCode==null with _live', () => {
+    expect(
+      isInFlightLog({ in_flight: true, statusCode: null, _live: null })
+    ).toBe(true)
+    expect(
+      isInFlightLog({ statusCode: null, _live: { phase: 'routing' } })
+    ).toBe(true)
+    expect(
+      isInFlightLog({
+        in_flight: false,
+        statusCode: 200,
+        _live: { phase: 'finalizing' },
+      })
+    ).toBe(false)
+    expect(isInFlightLog({ statusCode: null, _live: null })).toBe(false)
+    expect(isInFlightLog({ statusCode: 200, _live: null })).toBe(false)
+  })
+
+  it('maps live phases to Chinese labels and distinct styles', () => {
+    expect(livePhaseLabel('routing')).toBe('路由中')
+    expect(livePhaseLabel('retrying')).toBe('重试中')
+    expect(livePhaseLabel('streaming')).toBe('输出中')
+    expect(livePhaseLabel('finalizing')).toBe('收尾中')
+    expect(livePhaseLabel(null)).toBe('进行中')
+    expect(livePhaseBadgeClass('retrying')).toContain('amber')
+    expect(livePhaseBadgeClass('streaming')).toContain('sky')
+  })
+
+  it('resolves live node name, metadata, and deduplicates rows by stable key', () => {
+    const row = {
+      id: '0',
+      requestId: 'req_1',
+      createdAt: '2026-11-28T10:00:00.000Z',
+      vmId: null,
+      vmName: null,
+      accountId: null,
+      providerName: null,
+      attemptCount: null,
+      ttftMs: null,
+      providerChain: [],
+      in_flight: true,
+      _live: {
+        phase: 'streaming',
+        attempt_count: 2,
+        started_at: 1795860000000,
+        ttft_ms: 350,
+        vm_id: 'vm-2',
+        active_provider: 'slot-02',
+      },
+    } as unknown as UsageLogRow
+    expect(liveProviderName(row)).toBe('slot-02')
+    expect(resolveLiveMeta(row)).toMatchObject({
+      phase: 'streaming',
+      attemptCount: 2,
+      startedAtMs: 1795860000000,
+      ttftMs: 350,
+      vmId: 'vm-2',
+      activeProvider: 'slot-02',
+    })
+    const deduped = dedupeUsageLogs([
+      { ...row, id: 'log_final', in_flight: false, statusCode: 200 },
+      row,
+    ])
+    expect(deduped).toHaveLength(1)
+    expect(deduped[0].id).toBe('log_final')
+  })
+
+  it('maps gateway_protocol error class to caution tone instead of bad fallback', () => {
+    expect(ERROR_CLASS_TONE.gateway_protocol).toBe('caution')
+    expect(
+      errorClassTone({
+        error_class: 'gateway_protocol',
+        error_label: '协议不兼容',
+      })
+    ).toMatchObject({
+      key: 'gateway_protocol',
+      cls: 'caution',
+      label: '协议不兼容',
+    })
+  })
+
+  it('prefers vmCode in log display helpers, strips double gemini prefix, and classifies provider dots', () => {
+    expect(
+      slotCodeFromLog({
+        vmCode: 'g-01',
+        vmId: 'gemini:gemini-abc123',
+        vmName: 'Gemini One',
+        providerName: 'alice@gmail.com',
+      })
+    ).toBe('g-01')
+    expect(
+      slotCodeFromLog({
+        vmId: 'gemini:gemini-abc123',
+      })
+    ).toBe('gemini-abc123')
+    expect(providerDotClass('vm-a-01')).toContain('--tier-pro-solid')
+    expect(providerDotClass('vm-c-02')).toContain('--tier-codex-solid')
+    expect(providerDotClass('g-03')).toContain('--tier-gemini-solid')
+    expect(providerDotClass('custom')).toBeNull()
+
+    const chainAttempt = attempt({
+      attemptNumber: 1,
+      vmCode: 'vm-a-05',
+      vmId: 'vm-05',
+      vmName: 'Slot 5',
+      downstreamCommitted: true,
+    })
+    expect(chainItemName(chainAttempt)).toBe('vm-a-05')
+    expect(
+      finalProviderName({
+        vmCode: 'vm-a-05',
+        vmId: 'vm-05',
+        vmName: 'Slot 5',
+        providerName: 'a@b.com',
+        providerChain: [chainAttempt],
+      } as unknown as UsageLogRow)
+    ).toBe('vm-a-05')
+    expect(
+      liveProviderName({
+        createdAt: '2026-11-28T00:00:00Z',
+        attemptCount: 1,
+        ttftMs: null,
+        vmId: 'gemini:gemini-1',
+        vmCode: 'g-02',
+        accountId: null,
+        _live: {
+          phase: 'streaming',
+          vm_code: 'g-02',
+          vm_id: 'gemini:gemini-1',
+        },
+      } as unknown as UsageLogRow)
+    ).toBe('g-02')
+  })
+
+  it('provides non-2xx error badge tooltips, zh-CN labels, and full-text q filter roundtrip', () => {
+    expect(
+      statusBadgeTooltip(429, 'upstream_error', 'rate_limit', '触发限流')
+    ).toBe('触发限流（rate_limit）')
+    expect(statusBadgeTooltip(503, null, null, null)).toBe('HTTP 503')
+    expect(selectionReasonLabel('failover')).toBe('故障切换')
+    expect(selectionReasonLabel('rust-scheduler')).toBe('Rust 调度器')
+    expect(terminalStateLabel('failed_retryable')).toBe('可重试失败')
+    expect(stopReasonLabel('end_turn')).toContain('正常结束')
+    expect(livePhaseLabel('upstream')).toBe('请求中')
+    expect(livePhaseBadgeClass('upstream')).toContain('bg-cyan-100')
+    expect(viaLabel('craggemini')).toBe('CRAGGemini (craggemini)')
+    expect(viaLabel('gemini_api_key')).toBe('Gemini API Key (gemini_api_key)')
+    expect(viaLabel('codex-search')).toBe('Codex 搜索 (codex-search)')
+    expect(viaLabel('codex-images')).toBe('Codex 图像 (codex-images)')
+    expect(viaLabel('crag-gemini')).toContain('CRAGGemini')
+
+    const validated = validateLogsSearch({ q: '  rate_limit  ' })
+    expect(validated.q).toBe('rate_limit')
+    const filters = searchToFilters(validated)
+    expect(activeFilterCount(filters)).toBe(1)
+    expect(filtersToSearch(filters)).toEqual({ q: 'rate_limit' })
+    const apiFilters = filtersToApi(filters, [])
+    expect(apiFilters.q).toBe('rate_limit')
+    expect(usageLogFiltersQuery(apiFilters).get('q')).toBe('rate_limit')
   })
 })
