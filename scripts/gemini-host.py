@@ -7185,6 +7185,12 @@ class Host:
             raise Failure(503, "gemini_payload_source_missing")
         encrypted = self.is_crag_encrypted_payload(source)
         members = CRAG_PAYLOAD_FILES if encrypted else PAYLOAD_FILES
+        # An empty directory is "no payload installed", not a damaged one. Only
+        # report an incomplete payload when at least one member is present --
+        # otherwise a host that deliberately runs without the kernel (serving
+        # Code Assist directly) looks broken to the panel.
+        if not any((source / name).is_file() for name in members):
+            raise Failure(503, "gemini_payload_source_missing")
         if any(not (source / name).is_file() for name in members):
             raise Failure(503, "gemini_payload_incomplete")
         if installed and any(

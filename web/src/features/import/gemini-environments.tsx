@@ -363,11 +363,18 @@ const OAUTH_ISSUES = {
 }
 
 export function geminiPayloadIssue(inventory?: GeminiInventory) {
+  // `not_configured` with no kernel present at all is the supported
+  // Code Assist-only mode: inference does not need a kernel, so an absent source
+  // is not a fault. A payload that exists but is damaged still reports.
+  if (
+    inventory?.payload_state === 'not_configured' &&
+    (!inventory.payload_issue ||
+      inventory.payload_issue === 'gemini_payload_source_missing')
+  )
+    return null
   if (inventory?.payload_issue) return PAYLOAD_ISSUES[inventory.payload_issue]
   if (inventory?.payload_state === 'invalid')
     return PAYLOAD_ISSUES.gemini_payload_invalid
-  if (inventory?.payload_state === 'not_configured')
-    return '缺少签名载荷安装源或发行公钥。'
   if (
     inventory?.available &&
     (!inventory.payload_state || inventory.payload_state === 'unknown')
@@ -1783,12 +1790,19 @@ export function GeminiEnvironments({
     ? '已导入 OAuth 凭据，仍需完成官方 Google 授权。'
     : environment?.proxy_ready === false
       ? '绑定的 SOCKS5 / HTTP 代理不可用。'
-      : geminiPayloadIssue(inventory.data) ||
-        (inventory.data.oauth_runtime_issue
-          ? OAUTH_ISSUES[inventory.data.oauth_runtime_issue]
-          : awaitingRedemption
-            ? '请先兑换 CRAGGemini 内核。'
-            : null)
+      : // No kernel installed is a supported mode: inference is served straight
+        // from Code Assist and only the interactive terminal needs agy. The
+        // sandbox issue belongs here too -- it is another reason agy cannot run,
+        // not a reason inference is down.
+        inventory.data.payload_state === 'not_configured' &&
+          !geminiPayloadIssue(inventory.data)
+        ? '当前为直连模式：推理走 Code Assist，交互式终端需要安装签名载荷并在宿主机通过 prepare-gemini 准备沙箱。'
+        : geminiPayloadIssue(inventory.data) ||
+          (inventory.data.oauth_runtime_issue
+            ? OAUTH_ISSUES[inventory.data.oauth_runtime_issue]
+            : awaitingRedemption
+              ? '请先兑换 CRAGGemini 内核。'
+              : null)
 
   const boundProxy = environment
     ? (proxyPool.find((item) => item.id === environment.proxy_id) ?? null)
