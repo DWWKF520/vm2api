@@ -5535,6 +5535,21 @@ export function createGeminiScheduler({
                 // credential is read per turn and never cached here.
                 const codeAssist = await callHost('code-assist-token', { id }).catch(() => null)
                 if (codeAssist?.access_token) {
+                  // This path only speaks the native Gemini wire format: the
+                  // request body is built for agy and the response is relayed as
+                  // Gemini frames, both of which `directTarget` would normally
+                  // gate. Without a kernel there is no agy to ask, so the wire
+                  // flags stay false and a converted protocol would be answered
+                  // in the wrong shape. Refuse explicitly instead.
+                  const geminiWireInbound = inboundProtocol === 'gemini' || inboundProtocol === null
+                  if (!geminiWireInbound) {
+                    const message = `This Gemini environment runs without the CRAGGemini kernel and only accepts the native Gemini protocol (generateContent / streamGenerateContent). This request arrived as '${String(inboundProtocol)}'; call the Gemini endpoint, or install the kernel to enable protocol conversion.`
+                    const wrongWire = fail(400, 'gemini_invalid_request', message)
+                    wrongWire.localError = true
+                    wrongWire.retryable = false
+                    wrongWire.failoverable = false
+                    throw wrongWire
+                  }
                   const direct = await openCodeAssistStream({
                     accessToken: codeAssist.access_token,
                     // The host resolves the project during onboarding; the
