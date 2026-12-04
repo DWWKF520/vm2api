@@ -8,6 +8,7 @@ import {
   GeminiAuthorizationChallenge,
   GeminiEnvironments,
   GeminiOperationError,
+  geminiPayloadIssue,
   type GeminiEnvironment,
   type GeminiInventory,
 } from './gemini-environments'
@@ -1256,4 +1257,34 @@ test('EnvironmentData defensively folds Google tiered models and accepts model_e
   expect(quotaHtml).toContain('gemini-4-neon（已耗尽）')
   expect(quotaHtml).toContain('已耗尽')
   expect(quotaHtml).not.toContain('gemini-4-neon-high')
+})
+
+test('a kernel-less direct host is not treated as a payload fault', () => {
+  // `not_configured` plus an absent source is the supported Code Assist mode:
+  // creating and authorizing need no kernel, so nothing here may report a fault.
+  expect(
+    geminiPayloadIssue({
+      available: true,
+      payload_state: 'not_configured',
+      payload_issue: 'gemini_payload_source_missing',
+      environments: [],
+    } as unknown as GeminiInventory)
+  ).toBeNull()
+  // A payload that exists but is damaged still reports.
+  expect(
+    geminiPayloadIssue({
+      available: true,
+      payload_state: 'not_configured',
+      payload_issue: 'gemini_payload_incomplete',
+      environments: [],
+    } as unknown as GeminiInventory)
+  ).toContain('载荷不完整')
+  // Unresolved payload state is not silently accepted.
+  expect(
+    geminiPayloadIssue({
+      available: true,
+      payload_state: 'invalid',
+      environments: [],
+    } as unknown as GeminiInventory)
+  ).toContain('校验失败')
 })

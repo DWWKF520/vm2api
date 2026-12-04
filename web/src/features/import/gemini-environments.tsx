@@ -1780,8 +1780,18 @@ export function GeminiEnvironments({
   const payloadReady =
     inventory.data.payload_state === 'installed' &&
     inventory.data.release_activated !== false
+  // `not_configured` is the supported Code Assist-only mode: creating and
+  // authorizing an environment needs no kernel, because turns are served over
+  // HTTPS. Requiring a payload here greyed out the create and Google-authorize
+  // buttons on a host that works. Only a payload that exists but is unactivated
+  // (awaiting_redemption) or damaged has to block.
+  const directMode =
+    inventory.data.payload_state === 'not_configured' &&
+    !geminiPayloadIssue(inventory.data)
   const canInstall =
-    payloadReady || inventory.data.payload_state === 'install_on_create'
+    payloadReady ||
+    directMode ||
+    inventory.data.payload_state === 'install_on_create'
   const selectedId = environmentId || createdId
   const environment = inventory.data.environments.find(
     (item) => item.id === selectedId
@@ -1830,7 +1840,9 @@ export function GeminiEnvironments({
             disabled={
               busy ||
               !canInstall ||
-              Boolean(inventory.data.oauth_runtime_issue) ||
+              // Same reasoning as canInstall: bwrap/openvt/egress are what agy
+              // needs, not what a Code Assist sign-in needs.
+              (!directMode && Boolean(inventory.data.oauth_runtime_issue)) ||
               environment.proxy_ready === false
             }
             onClick={() =>
