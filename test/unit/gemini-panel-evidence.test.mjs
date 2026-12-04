@@ -390,10 +390,12 @@ test('Gemini panel /usage and /usage-probe endpoints: single-flight, accountView
   assert.equal(batchRes.body.data.succeeded, 1)
   assert.equal(usageProbeCalls, 2)
 
-  // 4) Auth error maps to 401 gemini_oauth_required without leaking credentials
+  // 4) Auth error maps to 409 gemini_oauth_required without leaking credentials.
+  // Not 401: the panel signs the operator out on any 401 from a panel API, and a
+  // dead Gemini credential is not a dead panel session.
   nextProbeMode = 'auth_error'
   const errRes = await panel({ method: 'POST' }, resObj, `/api/panel/gemini/environments/${envState.id}/usage`)
-  assert.equal(errRes.status, 401)
+  assert.equal(errRes.status, 409)
   assert.equal(errRes.body.ok, false)
   assert.equal(errRes.body.error.code, 'gemini_oauth_required')
   assert.doesNotMatch(JSON.stringify(errRes.body), /secret-user|secret-pass/)

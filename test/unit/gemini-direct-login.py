@@ -146,15 +146,36 @@ except host.Failure as err:
     assert err.status == 409, err.status
 assert len(fake.calls) == 1, "replay must not reach the token endpoint"
 
-# A rejected code surfaces as reauth, not success.
+# A rejected code surfaces as a failure, never as success. The status is 400 and
+# not 401 on purpose: the panel signs the operator out on any 401 from a panel
+# API, and a dead authorization code says nothing about their panel session.
 fake, login = new_login({"state": "reauth_required", "error": "invalid_grant"})
 try:
     login.submit("4/0FixtureCode", login.state, PROXY)
     raise AssertionError("invalid_grant must fail")
 except host.Failure as err:
-    assert err.status == 401, err.status
+    assert err.status == 400, err.status
+    assert err.code == "gemini_authorization_rejected", err.code
 assert login.finished() is False
 assert login.error_code == "invalid_grant"
+
+# A host without OAuth client credentials is a distinct, actionable failure.
+fake, login = new_login({"state": "error", "error": "oauth_client_not_configured"})
+try:
+    login.submit("4/0FixtureCode", login.state, PROXY)
+    raise AssertionError("missing client must fail")
+except host.Failure as err:
+    assert err.status == 409, err.status
+    assert err.code == "gemini_oauth_client_not_configured", err.code
+
+# A transport failure is reported as bad gateway, not as a rejected code.
+fake, login = new_login({"state": "error", "error": "code_exchange_transport_error"})
+try:
+    login.submit("4/0FixtureCode", login.state, PROXY)
+    raise AssertionError("transport failure must fail")
+except host.Failure as err:
+    assert err.status == 502, err.status
+    assert err.code == "gemini_authorization_transport_error", err.code
 
 # --- 3. Code exchange: form shape, client ladder, failure mapping -----------
 

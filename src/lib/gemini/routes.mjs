@@ -339,7 +339,7 @@ const HOST_ERRORS = {
     'Gemini 宿主服务在线，但 Google 授权流程未能启动，请检查宿主服务日志与绑定代理的出口连通性',
   ],
   gemini_authorization_rejected: [
-    401,
+    400,
     'Google 拒绝了这个授权码：它可能已过期、已被使用，或来自另一次授权。请重新发起授权并用最新的链接。',
   ],
   gemini_authorization_transport_error: [
@@ -587,7 +587,11 @@ function hostRequest(socketPath, operation, payload = {}, { signal = null, conne
                 throw hostError(data.code, response.statusCode, stage ? { stage } : null)
               }
               if (!terminal && operation !== 'redeem' && response.statusCode === 401 && !data?.code)
-                throw hostError('gemini_oauth_required', 401)
+                // Never forward 401 from these panel operations: the panel
+                // treats any 401 on a panel API as an expired session and signs
+                // the operator out. A dead Gemini credential is not a dead
+                // panel login -- report it as a conflict instead.
+                throw hostError('gemini_oauth_required', 409)
               if (!terminal && operation !== 'redeem' && response.statusCode === 403 && !data?.code)
                 throw hostError('gemini_account_ineligible', 403)
               if (!terminal && operation !== 'redeem' && response.statusCode === 404)
@@ -2778,7 +2782,8 @@ export function createGeminiPanelHandler({
     if (code === 'gemini_environment_not_found') return fail(404, code, 'Gemini 环境不存在')
     if (code === 'gemini_environment_conflict') return fail(409, code, 'Gemini 环境状态已变化，请刷新后重试')
     if (code === 'gemini_oauth_required') {
-      return fail(401, code, HOST_ERRORS.gemini_oauth_required?.[1] || '需要重新授权 Gemini 账号')
+      // 409, not 401: see the note above about panel session expiry.
+      return fail(409, code, HOST_ERRORS.gemini_oauth_required?.[1] || '需要重新授权 Gemini 账号')
     }
     if (Object.hasOwn(HOST_ERRORS, code)) {
       const [status, message] = HOST_ERRORS[code]

@@ -6277,10 +6277,14 @@ class DirectLogin:
         # cannot redeem anything, and a transport error is neither of those. A
         # single generic code left the operator guessing. The upstream reason
         # goes in the message because `reason` only accepts a fixed vocabulary.
+        #
+        # Deliberately never 401: the panel treats any 401 from a panel API as an
+        # expired session and signs the operator out. A rejected authorization
+        # code says nothing about their panel login.
         upstream = outcome.get("error_message")
         detail = f"upstream={self._error}" + (f": {upstream}" if isinstance(upstream, str) else "")
         if outcome.get("state") == "reauth_required" or self._error == "invalid_grant":
-            raise Failure(401, "gemini_authorization_rejected", message=detail)
+            raise Failure(400, "gemini_authorization_rejected", message=detail)
         if self._error == "oauth_client_not_configured":
             raise Failure(409, "gemini_oauth_client_not_configured", message=detail)
         if "transport" in self._error:
