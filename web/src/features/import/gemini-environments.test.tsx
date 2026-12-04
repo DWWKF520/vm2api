@@ -9,6 +9,7 @@ import {
   GeminiEnvironments,
   GeminiOperationError,
   geminiPayloadIssue,
+  parseGeminiAuthorizationInput,
   type GeminiEnvironment,
   type GeminiInventory,
 } from './gemini-environments'
@@ -1287,4 +1288,34 @@ test('a kernel-less direct host is not treated as a payload fault', () => {
       environments: [],
     } as unknown as GeminiInventory)
   ).toContain('校验失败')
+})
+
+test('authorization input accepts a bare code or the full callback URL', () => {
+  // A bare code stays a bare code: nothing to validate beyond its shape.
+  expect(parseGeminiAuthorizationInput('  4/0Abco6UkExampleCode_-~  ')).toEqual(
+    {
+      code: '4/0Abco6UkExampleCode_-~',
+    }
+  )
+  // The callback URL is the natural thing to paste, and it carries `state`,
+  // which the host compares against the attempt.
+  expect(
+    parseGeminiAuthorizationInput(
+      'https://antigravity.google/oauth-callback?state=abc123&code=4%2F0Abco6UkExample'
+    )
+  ).toEqual({ code: '4/0Abco6UkExample', state: 'abc123' })
+  // Anything else is rejected rather than silently forwarded.
+  for (const bad of [
+    '',
+    '   ',
+    'https://evil.example/oauth-callback?code=x&state=y',
+    'https://antigravity.google/oauth-callback?code=x',
+    'https://antigravity.google/oauth-callback?code=x&state=y&state=z',
+    'https://antigravity.google/oauth-callback?error=access_denied&code=x&state=y',
+    'https://antigravity.google/oauth-callback?state=y',
+    'https://antigravity.google/other?code=x&state=y',
+    'https://user:pw@antigravity.google/oauth-callback?code=x&state=y',
+  ]) {
+    expect(parseGeminiAuthorizationInput(bad), bad).toBeNull()
+  }
 })

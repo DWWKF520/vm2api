@@ -1347,6 +1347,44 @@ function GeminiDetails({
   )
 }
 
+/**
+ * Accept either a bare authorization code or the full callback URL.
+ *
+ * The redirect target is not a real page, so the browser shows 404 and the only
+ * way to retrieve the code is from the address bar. Pasting the whole URL is
+ * therefore the natural action, and it also carries `state` -- which the server
+ * compares against the attempt, so keeping it is strictly better than dropping
+ * it. Mirrors the server's own parser in routes.mjs.
+ */
+export function parseGeminiAuthorizationInput(
+  raw: string
+): { code: string } | { code: string; state: string } | null {
+  const value = String(raw || '').trim()
+  if (!value) return null
+  if (/^[A-Za-z0-9._~/-]{1,2048}$/.test(value)) return { code: value }
+  let url: URL
+  try {
+    url = new URL(value)
+  } catch {
+    return null
+  }
+  if (
+    url.origin !== 'https://antigravity.google' ||
+    url.pathname !== '/oauth-callback' ||
+    url.username ||
+    url.password ||
+    url.hash ||
+    url.searchParams.has('error')
+  )
+    return null
+  const codes = url.searchParams.getAll('code')
+  const states = url.searchParams.getAll('state')
+  if (codes.length !== 1 || states.length !== 1) return null
+  if (!/^[A-Za-z0-9._~/-]{1,2048}$/.test(codes[0])) return null
+  if (!/^[A-Za-z0-9._~-]{1,512}$/.test(states[0])) return null
+  return { code: codes[0], state: states[0] }
+}
+
 export function GeminiAuthorizationChallenge({
   environmentId,
   url,
@@ -1431,6 +1469,10 @@ export function GeminiAuthorizationChallenge({
         value={code}
         onChange={(event) => onCodeChange(event.target.value)}
       />
+      <p className='text-xs text-muted-foreground'>
+        授权后页面会显示 404，这是正常的：请把地址栏里的整条链接复制粘贴到这里，
+        其中包含授权码。
+      </p>
       <Button type='submit' disabled={busy || !code.trim()}>
         提交授权码
       </Button>
@@ -1723,17 +1765,28 @@ export function GeminiEnvironments({
         })
         setChallenge({ ...auth, id: action.id })
         setCode('')
+        // Open the consent page right away. `noopener` keeps the new tab from
+        // reaching back into the panel; popup blockers usually allow this
+        // because it happens inside the click's task.
+        window.open(auth.url, '_blank', 'noopener,noreferrer')
         return
       }
       if (action.type === 'complete') {
         if (!challenge || challenge.id !== action.id) {
           throw new Error('授权会话已失效，请重新发起 Google 授权。')
         }
+        // Forward `state` when the operator pasted the whole callback URL: the
+        // host compares it against the attempt, so keeping it fails closed on a
+        // URL from a different sign-in.
+        const parsed = parseGeminiAuthorizationInput(code)
+        if (!parsed) {
+          throw new Error('请粘贴授权码，或浏览器地址栏中的完整回调链接。')
+        }
         await api<GeminiEnvironment>(`${resource}/authorization`, {
           method: 'PUT',
           body: JSON.stringify({
             attempt_id: challenge.attempt_id,
-            code: code.trim(),
+            ...parsed,
           }),
         })
       }
