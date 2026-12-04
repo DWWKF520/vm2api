@@ -1508,7 +1508,24 @@ async function consumePassthroughStreamResponse(
   const parseNativePayload = (dataText) => {
     try {
       const payload = JSON.parse(dataText)
-      if (payload && typeof payload === 'object' && !Array.isArray(payload)) return payload
+      if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
+        // Code Assist wraps each frame as {"response": {...}, traceId, metadata}.
+        // Only that envelope is unwrapped: an openai-responses frame also carries
+        // a `response` key with different semantics, and must reach the
+        // responses parser untouched.
+        const inner = payload.response
+        if (
+          inner &&
+          typeof inner === 'object' &&
+          !Array.isArray(inner) &&
+          (Object.hasOwn(payload, 'traceId') || Object.hasOwn(payload, 'metadata')) &&
+          !Object.hasOwn(payload, 'type')
+        ) {
+          if (inner.usageMetadata && !payload.usageMetadata) payload.usageMetadata = inner.usageMetadata
+          return inner
+        }
+        return payload
+      }
     } catch {}
     // Retain the first explicit failure and never expose malformed upstream data.
     streamError ||= {
@@ -4245,11 +4262,17 @@ export function createGeminiScheduler({
       }
       const accounts = []
       const unlicensedAccounts = []
+      // The sandbox/egress prerequisites in `oauth_runtime_issue` gate only the
+      // agy native session. On a host with no installed payload there is no agy
+      // at all -- turns are served straight from Code Assist over ordinary
+      // HTTPS -- so those prerequisites must not disqualify the account, or
+      // every OAuth environment on such a host is silently unschedulable.
+      const payloadInstalled = view.payload_state === 'installed'
       for (const environment of view.environments) {
         if (
           environment?.auth_state !== 'authorized' ||
           environment.oauth_imported === true ||
-          (environment.auth_method === 'oauth' && view.oauth_runtime_issue) ||
+          (payloadInstalled && environment.auth_method === 'oauth' && view.oauth_runtime_issue) ||
           typeof environment.id !== 'string' ||
           !ID.test(environment.id) ||
           typeof environment.proxy_id !== 'string' ||
@@ -5529,11 +5552,54 @@ export function createGeminiScheduler({
                   })
                   if (direct.ok) {
                     lastUpstreamStatus = 200
-                    streamResponse = {
+                    // The stream consumers iterate the response object itself
+                    // (`for await (const chunk of response)`), which is how a
+                    // Node IncomingMessage behaves. A fetch body stream does not
+                    // expose that, so adapt it here -- otherwise the iterator is
+                    // missing and the turn dies as gemini_host_unavailable
+                    // despite Code Assist having answered 200.
+                    const codeAssistBody = direct.stream
+                    const adapted = {
                       statusCode: 200,
                       headers: { 'content-type': 'text/event-stream' },
-                      body: direct.stream,
+                      body: codeAssistBody,
+                      destroy() {
+                        try {
+                          if (typeof codeAssistBody?.cancel === 'function') codeAssistBody.cancel()
+                          else if (typeof codeAssistBody?.destroy === 'function') codeAssistBody.destroy()
+                        } catch {}
+                      },
+                      [Symbol.asyncIterator]() {
+                        const stream = codeAssistBody
+                        if (stream && typeof stream[Symbol.asyncIterator] === 'function') {
+                          return stream[Symbol.asyncIterator]()
+                        }
+                        if (stream && typeof stream.getReader === 'function') {
+                          const reader = stream.getReader()
+                          return {
+                            async next() {
+                              const { done, value } = await reader.read()
+                              return done ? { done: true, value: undefined } : { done: false, value }
+                            },
+                            async return() {
+                              try {
+                                await reader.cancel()
+                              } catch {}
+                              return { done: true, value: undefined }
+                            },
+                            [Symbol.asyncIterator]() {
+                              return this
+                            },
+                          }
+                        }
+                        throw new TypeError('Code Assist response body is not readable')
+                      },
                     }
+                    streamResponse = adapted
+                    // Code Assist frames are Gemini-shaped (wrapped in
+                    // `response`), so the gemini passthrough parser is the one
+                    // that can read them.
+                    passthroughProtocol = 'gemini'
                   } else {
                     lastUpstreamStatus = direct.status
                     throw codeAssistError(direct)

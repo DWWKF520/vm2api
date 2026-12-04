@@ -166,10 +166,14 @@ export function geminiHostBlocker(
   if (payloadIssue) return payloadIssue
   if (inventory?.payload_state === 'install_on_create')
     return '宿主尚未安装签名载荷'
-  if (
-    inventory?.payload_state === 'awaiting_redemption' ||
-    inventory?.release_activated === false
-  ) {
+  // `release_activated === false` only means something when a kernel is
+  // actually installed and waiting for a voucher. With no kernel at all
+  // (`not_configured`) inference runs over Code Assist and needs no redemption,
+  // so demanding one here blocked a working account.
+  if (inventory?.payload_state === 'awaiting_redemption') {
+    return '请先兑换 CRAGGemini 内核'
+  }
+  if (inventory?.payload_state === 'installed' && inventory?.release_activated === false) {
     return '请先兑换 CRAGGemini 内核'
   }
   if (environment.auth_method === 'oauth' && inventory?.oauth_runtime_issue) {

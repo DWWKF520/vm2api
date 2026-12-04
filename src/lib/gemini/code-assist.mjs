@@ -40,6 +40,26 @@ function randomTrajectory() {
 }
 
 /**
+ * Fields the agy-native path adds that Code Assist rejects outright.
+ *
+ * `conversation_id` and `system_prompt_mode` are agy's own hints to the
+ * craggemini kernel, not Gemini API fields: the upstream answers
+ * `Unknown name "conversation_id" at 'request': Cannot find field.`
+ * Session continuity on this path comes from `requestId` instead.
+ */
+const CODE_ASSIST_REJECTED_FIELDS = ['conversation_id', 'conversationId', 'system_prompt_mode']
+
+function stripCodeAssistRejected(body) {
+  let out = body
+  for (const key of CODE_ASSIST_REJECTED_FIELDS) {
+    if (!Object.hasOwn(out, key)) continue
+    if (out === body) out = { ...body }
+    delete out[key]
+  }
+  return out
+}
+
+/**
  * Wrap a plain Gemini body in the five-field Code Assist envelope.
  *
  * A caller that already sent an envelope passes through untouched, so the same
@@ -50,7 +70,9 @@ export function wrapCodeAssistRequest({ body, project, model, requestId, userAge
   if (!project || typeof project !== 'string' || project.length > 128) return null
   if (!model || typeof model !== 'string') return null
   if (!requestId || !REQUEST_ID_RE.test(requestId)) return null
-  const inner = body.request && typeof body.request === 'object' && !Array.isArray(body.request) ? body.request : body
+  const rawInner =
+    body.request && typeof body.request === 'object' && !Array.isArray(body.request) ? body.request : body
+  const inner = stripCodeAssistRejected(rawInner)
   const envelope = { project, requestId, request: inner, model, userAgent }
   if (Array.isArray(inner.tools) || inner.toolConfig) envelope.requestType = 'agent'
   return envelope
