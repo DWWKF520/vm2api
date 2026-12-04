@@ -3,6 +3,7 @@ import test from 'node:test'
 import {
   ANTIGRAVITY_USER_AGENT,
   buildCodeAssistRequestId,
+  codeAssistStepOf,
   fetchCodeAssistModels,
   openCodeAssistStream,
   wrapCodeAssistRequest,
@@ -31,6 +32,48 @@ test('request id follows the official five-segment form', () => {
   // Step is coerced, never trusted.
   assert.ok(buildCodeAssistRequestId('c', -3, 1790410048596).endsWith('/0'))
   assert.ok(buildCodeAssistRequestId('c', 'nope', 1790410048596).endsWith('/0'))
+})
+
+test('step counts conversation turns, not messages', () => {
+  // The official `step` segment advances once per turn. A turn is a user entry
+  // plus the model reply, so the same turn must yield the same step whether or
+  // not the reply is already in the array.
+  assert.equal(codeAssistStepOf({ contents: [{ role: 'user', parts: [{ text: 'hi' }] }] }), 1)
+  assert.equal(
+    codeAssistStepOf({
+      contents: [
+        { role: 'user', parts: [{ text: 'hi' }] },
+        { role: 'model', parts: [{ text: 'yo' }] },
+      ],
+    }),
+    1,
+  )
+  assert.equal(
+    codeAssistStepOf({
+      contents: [
+        { role: 'user', parts: [{ text: 'a' }] },
+        { role: 'model', parts: [{ text: 'b' }] },
+        { role: 'user', parts: [{ text: 'c' }] },
+      ],
+    }),
+    2,
+  )
+  // Multi-part model replies do not inflate the count.
+  assert.equal(
+    codeAssistStepOf({
+      contents: [
+        { role: 'user', parts: [{ text: 'a' }] },
+        { role: 'model', parts: [{ text: 'b' }, { text: 'c' }, { text: 'd' }] },
+      ],
+    }),
+    1,
+  )
+  // Degenerate bodies must not throw or produce a negative step.
+  assert.equal(codeAssistStepOf({ contents: [] }), 0)
+  assert.equal(codeAssistStepOf({}), 0)
+  assert.equal(codeAssistStepOf(null), 0)
+  assert.equal(codeAssistStepOf({ contents: 'nope' }), 0)
+  assert.equal(codeAssistStepOf({ contents: [null, 1, { role: 'model' }] }), 0)
 })
 
 test('envelope carries the five official fields and nests the gemini body', () => {

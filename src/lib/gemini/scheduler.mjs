@@ -1,5 +1,5 @@
 import { createResponsesOutputCollector } from './responses-output.mjs'
-import { buildCodeAssistRequestId, openCodeAssistStream } from './code-assist.mjs'
+import { buildCodeAssistRequestId, codeAssistStepOf, openCodeAssistStream } from './code-assist.mjs'
 import {
   createGeminiInferenceEvidence,
   inferenceEvidenceBinding,
@@ -5557,10 +5557,7 @@ export function createGeminiScheduler({
                     project: codeAssist.project_id || currentAccount?.project_id || null,
                     model: resolved.upstreamModel,
                     body: outboundBody,
-                    requestId: buildCodeAssistRequestId(
-                      outboundConversationId || id,
-                      Array.isArray(outboundBody?.contents) ? outboundBody.contents.length : 0,
-                    ),
+                    requestId: buildCodeAssistRequestId(outboundConversationId || id, codeAssistStepOf(outboundBody)),
                     proxyUrl,
                     signal,
                     timeoutMs: turnTimeoutMs,

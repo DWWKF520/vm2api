@@ -32,6 +32,23 @@ export function buildCodeAssistRequestId(conversationId, step, now = Date.now())
   return `agent/${conversation || 'conversation'}/${Math.trunc(now)}/${randomTrajectory()}/${Math.max(0, Math.trunc(step) || 0)}`
 }
 
+/**
+ * Turn index for a Gemini `contents` array.
+ *
+ * The official client's `step` segment counts conversation turns, not messages:
+ * one turn is a user entry plus the model reply. Counting user entries keeps the
+ * value stable across a turn regardless of how many model parts it produced.
+ */
+export function codeAssistStepOf(body) {
+  const contents = Array.isArray(body?.contents) ? body.contents : null
+  if (!contents) return 0
+  let turns = 0
+  for (const entry of contents) {
+    if (entry && typeof entry === 'object' && entry.role === 'user') turns += 1
+  }
+  return turns
+}
+
 function randomTrajectory() {
   // 8 hex chars, same length as the official client's trajectory segment.
   let out = ''
