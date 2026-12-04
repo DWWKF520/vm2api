@@ -11741,6 +11741,39 @@ class Host:
             return {"cancelled": self.cancel_infer(identifier, req_id)}
         if operation in ("terminal-start", "terminal-io", "terminal-stop"):
             return self.terminal_request(operation, env, body)
+        if operation == "code-assist-token":
+            # The control plane serves direct Code Assist turns itself (same
+            # proxy agent as every other provider) but the credential stays in
+            # this root-only profile, so it is handed out per call instead of
+            # being mirrored into the panel's state.
+            if not self._direct_oauth(env):
+                raise Failure(409, "gemini_oauth_required")
+            profile = env.get("profile")
+            if not profile:
+                raise Failure(409, "gemini_oauth_required")
+            opened = profile_secrets(
+                self.directory / identifier / profile,
+                self.env_uid(env),
+                include_raw=True,
+            )
+            if not opened:
+                raise Failure(409, "gemini_oauth_required")
+            _secrets, raw = opened
+            try:
+                doc = json.loads(raw)
+            except (ValueError, RecursionError):
+                raise Failure(409, "gemini_oauth_required") from None
+            credential = doc.get("token") if isinstance(doc, dict) else None
+            access_token = credential.get("access_token") if isinstance(credential, dict) else None
+            if not isinstance(access_token, str) or not OAUTH_ACCESS_TOKEN.fullmatch(access_token):
+                raise Failure(409, "gemini_oauth_required")
+            project = (env.get("account") or {}).get("project_id")
+            expires_at = credential.get("expiry")
+            return {
+                "access_token": access_token,
+                "project_id": project if isinstance(project, str) else None,
+                "expires_at": expires_at if isinstance(expires_at, str) else None,
+            }
         if operation == "logout":
             if env.get("auth_method", "oauth") != "oauth":
                 raise Failure(409)
@@ -13056,6 +13089,7 @@ class ControlHandler(BaseHTTPRequestHandler):
                 "terminal-start",
                 "terminal-io",
                 "terminal-stop",
+                "code-assist-token",
                 "install-payload",
                 "ensure-payload",
                 "maintenance-status",

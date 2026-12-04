@@ -1,4 +1,5 @@
 import { createResponsesOutputCollector } from './responses-output.mjs'
+import { buildCodeAssistRequestId, openCodeAssistStream } from './code-assist.mjs'
 import {
   createGeminiInferenceEvidence,
   inferenceEvidenceBinding,
@@ -755,6 +756,38 @@ function fail(status, code, message = FAILURES[code]?.[1] || code) {
   const error = new Error(message)
   error.status = status
   error.code = code
+  return error
+}
+
+/**
+ * Map a Code Assist HTTP failure onto the scheduler's error vocabulary.
+ *
+ * 401/403 mean the account's grant is gone, which is the same condition the host
+ * reports as `gemini_oauth_required`; everything else keeps the upstream status
+ * so failover and circuit logic see what actually happened.
+ */
+function codeAssistError(outcome) {
+  const status = Number.isInteger(outcome?.status) ? outcome.status : 0
+  const code =
+    outcome?.code ||
+    {
+      0: 'gemini_host_unavailable',
+      400: 'gemini_invalid_request',
+      401: 'gemini_oauth_required',
+      403: 'gemini_oauth_required',
+      404: 'gemini_model_unavailable',
+      429: 'gemini_quota_exhausted',
+    }[status] ||
+    'gemini_inference_failed'
+  const error = fail(status >= 400 && status <= 599 ? status : 502, code)
+  if (status) error.upstreamStatus = status
+  if (typeof outcome?.errorBody === 'string' && outcome.errorBody) {
+    try {
+      const parsed = JSON.parse(outcome.errorBody)
+      const message = parsed?.error?.message
+      if (typeof message === 'string' && message) error.message = message.slice(0, 512)
+    } catch {}
+  }
   return error
 }
 
@@ -4175,9 +4208,15 @@ export function createGeminiScheduler({
       }
       let view = await fetchHostList({ force: forceRefresh })
       if (!Array.isArray(view?.environments)) throw fail(502, 'gemini_host_protocol_error')
-      if (view.payload_state !== 'installed') return { models: [], accounts: [] }
+      // Without an installed payload the native agy path cannot run, but an
+      // authorized OAuth environment is still servable straight from Code
+      // Assist, so only CRAG seat reconciliation below is payload-gated.
       const payloadMode = view.payload_mode === 'crag_subscription' ? 'crag_subscription' : 'legacy_release'
-      if (payloadMode === 'crag_subscription' && cragSubscription?.reconcileEnvironmentSeats) {
+      if (
+        view.payload_state === 'installed' &&
+        payloadMode === 'crag_subscription' &&
+        cragSubscription?.reconcileEnvironmentSeats
+      ) {
         const needSeat = view.environments.filter(
           (environment) =>
             environment?.auth_state === 'authorized' &&
@@ -5462,6 +5501,43 @@ export function createGeminiScheduler({
                   throw directOutcome.error
                 } else {
                   effectiveDirectClient.invalidate(id)
+                }
+              }
+              if (!streamResponse) {
+                // A payload-less host has no agy to drive, but an authorized
+                // OAuth account can still answer: serve the turn from Code
+                // Assist in this process, over the same proxy agent every
+                // other provider uses. The host decides whether the account is
+                // eligible (it answers 409 for anything else), and the
+                // credential is read per turn and never cached here.
+                const codeAssist = await callHost('code-assist-token', { id }).catch(() => null)
+                if (codeAssist?.access_token) {
+                  const direct = await openCodeAssistStream({
+                    accessToken: codeAssist.access_token,
+                    // The host resolves the project during onboarding; the
+                    // cached account row is only a fallback.
+                    project: codeAssist.project_id || currentAccount?.project_id || null,
+                    model: resolved.upstreamModel,
+                    body: outboundBody,
+                    requestId: buildCodeAssistRequestId(
+                      outboundConversationId || id,
+                      Array.isArray(outboundBody?.contents) ? outboundBody.contents.length : 0,
+                    ),
+                    proxyUrl,
+                    signal,
+                    timeoutMs: turnTimeoutMs,
+                  })
+                  if (direct.ok) {
+                    lastUpstreamStatus = 200
+                    streamResponse = {
+                      statusCode: 200,
+                      headers: { 'content-type': 'text/event-stream' },
+                      body: direct.stream,
+                    }
+                  } else {
+                    lastUpstreamStatus = direct.status
+                    throw codeAssistError(direct)
+                  }
                 }
               }
               if (!streamResponse) {
