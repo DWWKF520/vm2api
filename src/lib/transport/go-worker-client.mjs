@@ -925,7 +925,7 @@ function dumpSessionEnvelope(envelope) {
 
 function gateCragBody(body, print, health, isolated = false, dropSampling = false, strictPassthrough = false) {
   if (!body || typeof body !== 'object') return body
-  if (print && !strictPassthrough) alignSamplingWithThinking(body, { drop: dropSampling })
+  if (!strictPassthrough) alignSamplingWithThinking(body, { drop: dropSampling })
   const caps = print && Array.isArray(health?.capabilities) ? health.capabilities : []
   const headlessBridge = print && isHeadlessBridgeCaps(caps)
   const promptSpecV1 = print && isPromptSpecV1Caps(caps, health)
@@ -1383,7 +1383,7 @@ async function redactionContext({ routing, exec, redactionPrincipal, redactionSe
   return { principal: redactionPrincipal, session: redactionSession || '', maxBodyBytes: state.maxBodyBytes }
 }
 
-async function preparePrebuiltEnvelope(envelope, redaction, messages, exec, cragPrint) {
+async function preparePrebuiltEnvelope(envelope, redaction, messages, exec, cragPrint, dropSampling = false) {
   // A prebuilt (e.g. Codex) envelope has no trusted Messages-side cwd source.
   const { caller_cwd: _callerCwd, ...out } = envelope
   if (messages) {
@@ -1396,6 +1396,7 @@ async function preparePrebuiltEnvelope(envelope, redaction, messages, exec, crag
       print,
       exec?.workerStatus,
       out.request_context?.purpose === 'auto_mode_classifier',
+      dropSampling,
     )
     if (out.headers && typeof out.headers === 'object') {
       out.headers = Object.fromEntries(
@@ -1427,8 +1428,16 @@ function invalidKernelResult(error) {
   }
 }
 
+// helper 的 409 回的是纯文本码。签名历史命中脱敏规则、或 continuation 与当前脱敏状态不符，
+// 同一份请求原样重发结果不会变；不带终态标记，调用方和中继只看到一个 409，会一直重发。
+const REDACTION_SIGNED_HISTORY_MESSAGE =
+  'Content redaction matched text inside signed thinking history, which cannot be rewritten. ' +
+  'Resending the same request will not help: start a new conversation, ' +
+  'or ask the administrator to adjust the redaction rules or allow list.'
+
 function redactionResult(error) {
   if (!String(error?.code || '').startsWith('redaction_')) return null
+  const terminal = error.status === 413 || error.status === 409
   return {
     ok: false,
     status: error.status || 503,
@@ -1438,8 +1447,11 @@ function redactionResult(error) {
       error: {
         type: error.status === 413 ? 'invalid_request_error' : 'api_error',
         code: error.code,
-        message: String(error.message || error).slice(0, 300),
-        ...(error.status === 413 ? { details: { retryable: false } } : {}),
+        message:
+          error.code === 'redaction_signed_history_requires_reset'
+            ? REDACTION_SIGNED_HISTORY_MESSAGE
+            : String(error.message || error).slice(0, 300),
+        ...(terminal ? { details: { retryable: false } } : {}),
       },
     },
     headers: {},
@@ -1546,6 +1558,7 @@ async function callGoWorkerRaw({
   promptSpec = null,
   callerCwd = null,
   repaired = false,
+  dropSampling = false,
   strictPassthrough = false,
   officialPassthrough = null,
   officialTraffic = null,
@@ -1579,6 +1592,7 @@ async function callGoWorkerRaw({
       cragPrint,
       requestContext,
       repaired,
+      dropSampling,
       strictPassthrough,
       officialPassthrough,
       officialTraffic,
@@ -1638,6 +1652,7 @@ async function callGoWorkerRaw({
             requestPath === '/internal/v1/messages',
             exec,
             cragPrint,
+            dropSampling,
           ),
           thread: null,
           redaction,
@@ -1658,6 +1673,7 @@ async function callGoWorkerRaw({
           callerCwd,
           requestContext,
           repaired,
+          dropSampling,
           strictPassthrough,
           officialPassthrough,
           officialTraffic,
@@ -2019,6 +2035,7 @@ async function streamGoWorkerRaw({
             requestPath === '/internal/v1/messages',
             exec,
             cragPrint,
+            dropSampling,
           ),
           thread: null,
           redaction,
@@ -2677,7 +2694,16 @@ export function probeWorkerAttemptGuard(exec, opts = {}) {
   return probeAttemptGuard(exec, opts)
 }
 
-export async function ensureWorkerCredential(exec, { force = false, skewMs = REFRESH_SKEW_MS } = {}) {
+export async function ensureWorkerCredential(
+  exec,
+  { force = false, skewMs = REFRESH_SKEW_MS, signal, negativeCacheMs, bypassNegativeCache = false } = {},
+) {
+  if (signal?.aborted) {
+    const err = new Error('OAuth credential refresh aborted')
+    err.name = 'AbortError'
+    err.code = 'ABORT_ERR'
+    throw err
+  }
   if (isCrsMock()) {
     return {
       ok: true,
@@ -2718,46 +2744,58 @@ export async function ensureWorkerCredential(exec, { force = false, skewMs = REF
 
   const snapshotRefresh = String(credential.refresh_token || '')
   const lockKey = String(exec.homeDir || exec.vm?.id || 'credential')
-  return withCredentialRefreshLock(lockKey, async () => {
-    if (exec?.homeDir) relinkPanelCredential(exec.homeDir)
-    const live = readWorkerCredentialFile(exec.homeDir) || credential
-    const liveRefresh = String(live?.refresh_token || '')
-    if (snapshotRefresh && liveRefresh && snapshotRefresh !== liveRefresh) {
-      return {
-        ok: true,
-        status: 200,
-        refreshed: false,
-        refresh_class: 'already_fresh',
-        credential: credentialSummary(live, Date.now()),
+  const readStamp = () => String(readWorkerCredentialFile(exec.homeDir)?.refresh_token || '')
+  return withCredentialRefreshLock(
+    lockKey,
+    async () => {
+      if (exec?.homeDir) relinkPanelCredential(exec.homeDir)
+      const live = readWorkerCredentialFile(exec.homeDir) || credential
+      const liveRefresh = String(live?.refresh_token || '')
+      if (snapshotRefresh && liveRefresh && snapshotRefresh !== liveRefresh) {
+        return {
+          ok: true,
+          status: 200,
+          refreshed: false,
+          refresh_class: 'already_fresh',
+          credential: credentialSummary(live, Date.now()),
+        }
       }
-    }
-    const liveNow = Date.now()
-    if (!force && !needsRefresh(live.expires_at, liveNow, skewMs) && !isApiKeyMode(live.type || live.mode)) {
-      return {
-        ok: true,
-        status: 200,
-        refreshed: false,
-        refresh_class: 'already_fresh',
-        credential: credentialSummary(live, liveNow),
+      const liveNow = Date.now()
+      if (!force && !needsRefresh(live.expires_at, liveNow, skewMs) && !isApiKeyMode(live.type || live.mode)) {
+        return {
+          ok: true,
+          status: 200,
+          refreshed: false,
+          refresh_class: 'already_fresh',
+          credential: credentialSummary(live, liveNow),
+        }
       }
-    }
-    // The panel worker only refreshes inside its own 5-minute window; an early
-    // scheduled refresh has to force it.
-    const result = await runSlotOauth(exec, 'refresh', { force: !!force || skewMs > REFRESH_SKEW_MS })
-    const body = result?.body || {}
-    const refreshedCredential = readWorkerCredentialFile(exec.homeDir)
-    const mapped = {
-      ok: !!result?.ok,
-      status: result?.status || 0,
-      refreshed: !!body.refreshed,
-      refresh_class: result?.ok ? (body.refreshed ? 'rotated' : 'already_fresh') : undefined,
-      credential: result?.ok ? credentialSummary({ ...(refreshedCredential || {}), ...body }, Date.now()) : undefined,
-      error: result?.ok ? undefined : body.error,
-      attempt_guard: result?.attempt_guard,
-    }
-    if (!mapped.ok) mapped.refresh_class = classifyCredentialRefresh(mapped)
-    return mapped
-  })
+      // The panel worker only refreshes inside its own 5-minute window; an early
+      // scheduled refresh has to force it.
+      const result = await runSlotOauth(exec, 'refresh', { force: !!force || skewMs > REFRESH_SKEW_MS })
+      const body = result?.body || {}
+      const refreshedCredential = readWorkerCredentialFile(exec.homeDir)
+      const mapped = {
+        ok: !!result?.ok,
+        status: result?.status || 0,
+        refreshed: !!body.refreshed,
+        refresh_class: result?.ok ? (body.refreshed ? 'rotated' : 'already_fresh') : undefined,
+        credential: result?.ok ? credentialSummary({ ...(refreshedCredential || {}), ...body }, Date.now()) : undefined,
+        error: result?.ok ? undefined : body.error,
+        attempt_guard: result?.attempt_guard,
+      }
+      if (!mapped.ok) mapped.refresh_class = classifyCredentialRefresh(mapped)
+      return mapped
+    },
+    {
+      singleflight: true,
+      signal,
+      ...(negativeCacheMs !== undefined ? { negativeCacheMs } : {}),
+      bypassNegativeCache,
+      negativeCacheStamp: readStamp,
+      isNegativeCacheValid: (stamp) => !stamp || readStamp() === stamp,
+    },
+  )
 }
 
 export function credentialSummary(credential, now = Date.now()) {
@@ -2973,7 +3011,11 @@ export async function callWorkerPost(
   }
 }
 
-export async function callWorkerGet(exec, requestPath, { timeoutMs = 30000, signal } = {}) {
+export async function callWorkerGet(
+  exec,
+  requestPath,
+  { timeoutMs = 30000, signal, requireInternalToken = false, maxResponseBytes } = {},
+) {
   if (isCrsMock()) {
     if (requestPath === '/internal/v1/models') {
       return {
@@ -3042,8 +3084,8 @@ export async function callWorkerGet(exec, requestPath, { timeoutMs = 30000, sign
     return runSlotOauth(exec, 'usage', { timeoutMs })
   }
   try {
-    const response = await workerRequest(exec, { requestPath, timeoutMs, signal })
-    const data = await readAll(response)
+    const response = await workerRequest(exec, { requestPath, timeoutMs, signal, requireInternalToken })
+    const data = maxResponseBytes != null ? await readAll(response, maxResponseBytes) : await readAll(response)
     return {
       ok: response.statusCode >= 200 && response.statusCode < 300,
       status: response.statusCode || 0,
@@ -3159,6 +3201,18 @@ export function isRecoverableThinkingOnly(result) {
 }
 
 /**
+ * Provider facts for a recovered thinking-only reply. The kernel projected the
+ * reply as an invalid 502 (`response_valid: false`, `delivery_error`); left as
+ * is, the native-handoff completion contract still judges the recovered 200
+ * incomplete, so an uncommitted hop is retried on the same account and a
+ * committed one is turned back into a 502.
+ */
+function recoveredThinkingOnlyFacts(facts) {
+  const { delivery_error: _deliveryError, validation_error: _validationError, ...rest } = facts
+  return { ...rest, public_status: 200, response_valid: true }
+}
+
+/**
  * Records which SSE events actually reached `onEvent`, so a recovered
  * thinking-only reply can be closed cleanly after the hop already committed
  * (realtime delivery commits on the first thinking delta).
@@ -3254,6 +3308,7 @@ export function recoverThinkingOnlyMaxTokens(
       body,
       usage,
       model: facts.model,
+      providerResult: recoveredThinkingOnlyFacts(facts),
       stopReason: 'max_tokens',
       sawMessageStop: true,
       committed,

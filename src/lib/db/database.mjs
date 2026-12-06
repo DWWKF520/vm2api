@@ -117,6 +117,25 @@ function reconcileHistorical001ProxySchema(db, checksum) {
   return true
 }
 
+/**
+ * The manager-role branch shipped `cluster_node_owner` as 081; upstream's own
+ * 081 arrived with the merge and took the number. A database that applied the
+ * old file keeps its row under 081, which would now fail the checksum check
+ * against upstream's file, so that row is moved to the renumbered version.
+ */
+function reconcileClusterNodeOwnerMigrationVersion(db, dir, files) {
+  const from = '081'
+  const to = '085'
+  const oldFile = `${from}_cluster_node_owner.sql`
+  const newFile = `${to}_cluster_node_owner.sql`
+  if (!files.includes(newFile)) return
+  const get = db.prepare('SELECT name FROM schema_migrations WHERE version = ?')
+  if (get.get(from)?.name !== oldFile) return
+  if (get.get(to)) return
+  const { canonical } = migrationChecksums(fs.readFileSync(path.join(dir, newFile), 'utf8'))
+  db.prepare('UPDATE schema_migrations SET version = ?, name = ?, checksum = ? WHERE version = ?').run(to, newFile, canonical, from)
+}
+
 function reconcileCragShopMigrationVersions(db, dir, files) {
   if (!files.includes('055_account_lifetime_usage.sql')) return
   const get = db.prepare('SELECT name, checksum FROM schema_migrations WHERE version = ?')
@@ -376,7 +395,8 @@ export function applyMigrations(db, { migrationsDir } = {}) {
         .sort()
     : []
 
-  reconcileCragShopMigrationVersions(db, dir, files)
+    reconcileCragShopMigrationVersions(db, dir, files)
+    reconcileClusterNodeOwnerMigrationVersion(db, dir, files)
 
   const appliedRows = db.prepare('SELECT version, checksum FROM schema_migrations').all()
   const applied = new Map(appliedRows.map((r) => [r.version, r.checksum]))

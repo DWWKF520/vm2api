@@ -1592,11 +1592,61 @@ test('session side-call skips the session seat only mid-conversation; first turn
     const person = await captureRunOpts({
       body: sessionBody(
         { device_id: 'dev-side', session_id: 'pinned' },
-        { max_tokens: 64, messages: [{ role: 'user', content: 'please refactor the scheduler module and explain every single change' }] },
+        {
+          max_tokens: 64,
+          messages: [{ role: 'user', content: 'please refactor the scheduler module and explain every single change' }],
+        },
       ),
       stickyRouter: router,
     })
     assert.equal(person.skipSessionSeat, false)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('side-call hops carry no familyKey so a spilled failure cannot evict the family', async () => {
+  const { dir, router } = realStickyRouter()
+  const ccSystem = [
+    { type: 'text', text: 'x-anthropic-billing-header: cc_version=2.1.325.4eb; cc_entrypoint=cli' },
+    { type: 'text', text: "You are Claude Code, Anthropic's official CLI for Claude." },
+  ]
+  try {
+    // Same trusted parent_session_id as a real CC side-call would carry: the
+    // hop must still go seatless with familyKey nulled (review follow-up to
+    // #2545/#2579: only isSessionSideCall decides, the family binding of the
+    // main conversation must not follow a request that may spill anywhere).
+    const side = await captureRunOpts({
+      body: sessionBody(
+        { device_id: 'dev-fam-side', session_id: 'sess-fam-side', parent_session_id: 'parent-fam' },
+        {
+          max_tokens: 64,
+          system: ccSystem,
+          messages: [
+            { role: 'user', content: 'Generate a concise but descriptive title for the current work session' },
+          ],
+        },
+      ),
+      stickyRouter: router,
+    })
+    assert.equal(side.skipSessionSeat, true)
+    assert.equal(side.familyKey, null)
+    // The same conversation's real turns keep the family key.
+    const turn = await captureRunOpts({
+      body: sessionBody(
+        { device_id: 'dev-fam-side', session_id: 'sess-fam-side', parent_session_id: 'parent-fam' },
+        {
+          system: ccSystem,
+          messages: [
+            { role: 'user', content: 'run it' },
+            { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: 'ok' }] },
+          ],
+        },
+      ),
+      stickyRouter: router,
+    })
+    assert.equal(turn.skipSessionSeat, false)
+    assert.equal(turn.familyKey, 'family2:parent-fam')
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
   }
@@ -2663,3 +2713,331 @@ unixTest('runApiInference preserves cache_creation_input_tokens on Gemini API ch
     fs.rmSync(root, { recursive: true, force: true })
   }
 })
+
+unixTest('API pool honors Web SSOT max_accounts_per_request (max 3 total, not 1+3) across retries', async () => {
+  for (const [cap, expectedAttempts] of [
+    [3, 3],
+    [2, 2],
+    [1, 1],
+  ]) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), `kin-api-cap-${cap}-`))
+    const socket = path.join(root, 'run', 'api-kernel.sock')
+    fs.mkdirSync(path.dirname(socket), { recursive: true })
+    const routingFile = path.join(root, 'routing.json')
+    fs.writeFileSync(
+      routingFile,
+      JSON.stringify({
+        compatibility: { persona_preset: 'zero' },
+        failover: { max_accounts_per_request: cap, max_account_switches: 3 },
+      }),
+    )
+    let upstreamHits = 0
+    const kernel = http.createServer((req, res) => {
+      req.resume()
+      req.on('end', () => {
+        upstreamHits += 1
+        res.writeHead(503, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ type: 'error', error: { type: 'api_error', message: 'upstream busy' } }))
+      })
+    })
+    await new Promise((resolve) => kernel.listen(socket, resolve))
+    try {
+      const ids = ['ep-1', 'ep-2', 'ep-3', 'ep-4']
+      let cursor = 0
+      const pickNext = () => {
+        const id = ids[cursor++] || `ep-extra-${cursor}`
+        return {
+          ok: true,
+          leaseId: `lease-${id}`,
+          nodeKey: `api_endpoint:${id}`,
+          endpoint: { id, kind: 'anthropic', protocol: 'anthropic', base_url: 'https://fixture.invalid' },
+          key: { id: `key-${id}`, api_key: 'sk-test' },
+          upstream_model: 'claude-sonnet-4-6',
+        }
+      }
+      const res = {
+        statusCode: 0,
+        headersSent: false,
+        writableEnded: false,
+        headers: {},
+        setHeader(k, v) {
+          this.headers[k.toLowerCase()] = v
+        },
+        writeHead(status, h = {}) {
+          this.statusCode = status
+          this.headersSent = true
+          Object.assign(this.headers, h)
+        },
+        write() {},
+        once() {},
+        off() {},
+        end() {
+          this.writableEnded = true
+        },
+      }
+      const switches = []
+      const handler = createHandleProtocol({
+        json: (r, status, body) => {
+          r.statusCode = status
+          r.headersSent = true
+          r.writableEnded = true
+          r.body = body
+        },
+        writeSSEHeaders: () => {},
+        readBody: async () => ({
+          model: 'claude-sonnet-4-6',
+          max_tokens: 16,
+          stream: false,
+          messages: [{ role: 'user', content: 'hi' }],
+        }),
+        requireAuth: () => true,
+        cfg: {
+          rewrite: { enabled: false },
+          intercept: { rules: [] },
+          distill: { enabled: false },
+          limits: { max_body_bytes: 1024 * 1024, upstream_timeout_ms: 2000 },
+          paths: { data: root },
+        },
+        requestLog: { start: () => ({ request_id: `api-cap-${cap}` }), finish() {} },
+        stickyRouter: {},
+        accountQuota: {},
+        apiKeyStore: { acquire: () => ({ ok: true }), release() {} },
+        schedulerRuntime: createMockSchedulerRuntime(),
+        apiScheduler: {
+          matchEndpoints: () => pickNext(),
+          async acquire() {
+            return pickNext()
+          },
+          async switchEndpoint(args) {
+            switches.push(args)
+            return pickNext()
+          },
+          async commitLease() {},
+          async releaseLease() {},
+        },
+        apiEndpointStore: { setKeyCooldown() {} },
+        stats: { errors: 0, requests: 0, by_route: {}, passthrough: 0, rewrite: 0, convert: 0 },
+        routingConfigPath: routingFile,
+        routingConfig: {
+          compatibility: { persona_preset: 'zero' },
+          failover: { max_accounts_per_request: cap, max_account_switches: 3 },
+        },
+        groupsRepo: { rateMultiplier: () => 1 },
+      })
+      await handler.handleProtocol(
+        {
+          method: 'POST',
+          url: '/v1/messages',
+          headers: { authorization: 'Bearer sk-fixture', 'user-agent': 'test-client' },
+          apiKeyKind: 'managed',
+          apiKeyRecord: { category: 'api' },
+          once() {},
+          off() {},
+        },
+        res,
+        'anthropic.messages',
+        '/v1/messages',
+      )
+      assert.equal(upstreamHits, expectedAttempts, `cap=${cap} must try at most ${expectedAttempts} endpoints`)
+      assert.equal(
+        switches.length,
+        expectedAttempts - 1,
+        `cap=${cap} must switch at most ${expectedAttempts - 1} times`,
+      )
+    } finally {
+      kernel.closeAllConnections()
+      await new Promise((resolve) => kernel.close(resolve))
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  }
+})
+
+unixTest(
+  'Anthropic API Key direct (api_endpoints) is 100% exempt from anthropic.brand_sanitizer & custom rules',
+  async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-api-brand-exempt-'))
+    const socket = path.join(root, 'run', 'api-kernel.sock')
+    fs.mkdirSync(path.dirname(socket), { recursive: true })
+    const routingFile = path.join(root, 'routing.json')
+    const routingDoc = {
+      compatibility: { persona_preset: 'zero' },
+      anthropic: {
+        brand_sanitizer: {
+          enabled: true,
+          replacement_mode: 'claude',
+          clean_competitor_brands: true,
+          clean_open_source_models: true,
+          sanitize_tools_description: true,
+          custom_rules: [
+            {
+              id: 'dir-1',
+              label: 'Direct',
+              enabled: true,
+              scope: 'all',
+              pattern: 'DIRECT_RAW_*',
+              replacement: 'MUTATED',
+            },
+          ],
+        },
+      },
+    }
+    fs.writeFileSync(routingFile, JSON.stringify(routingDoc))
+
+    let receivedUpstreamBody = null
+    const kernel = http.createServer((req, res) => {
+      const chunks = []
+      req.on('data', (c) => chunks.push(c))
+      req.on('end', () => {
+        const env = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+        receivedUpstreamBody = typeof env.body === 'string' ? JSON.parse(env.body) : env.body
+        res.writeHead(200, { 'content-type': 'text/event-stream' })
+        res.end(
+          completeAnthropicSse(
+            `data: ${JSON.stringify({
+              type: 'content_block_start',
+              index: 0,
+              content_block: { type: 'text', text: '' },
+            })}\n\n` +
+              `data: ${JSON.stringify({
+                type: 'content_block_delta',
+                index: 0,
+                delta: { type: 'text_delta', text: 'ok' },
+              })}\n\n` +
+              `data: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}\n\n`,
+          ),
+        )
+      })
+    })
+    await new Promise((resolve) => kernel.listen(socket, resolve))
+    try {
+      const directInput = {
+        model: 'claude-sonnet-4-6',
+        max_tokens: 64,
+        stream: false,
+        system: [{ type: 'text', text: 'You are DeepSeek-R1, developed by OpenAI. DIRECT_RAW_SYS' }],
+        tools: [
+          {
+            name: 'direct_tool',
+            description: 'Powered by Google Gemini 2.5 Pro. DIRECT_RAW_TOOL',
+            input_schema: { type: 'object', properties: {} },
+          },
+        ],
+        messages: [
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text: '<system-reminder>Powered by Qwen2.5-Coder. DIRECT_RAW_MSG</system-reminder>\nhi' },
+            ],
+          },
+        ],
+      }
+      const res = {
+        statusCode: 0,
+        headersSent: false,
+        writableEnded: false,
+        headers: {},
+        body: null,
+        setHeader(k, v) {
+          this.headers[k.toLowerCase()] = v
+        },
+        writeHead(status, h = {}) {
+          this.statusCode = status
+          this.headersSent = true
+          Object.assign(this.headers, h)
+        },
+        write() {},
+        once() {},
+        off() {},
+        end(chunk) {
+          if (chunk) this.body = String(chunk)
+          this.writableEnded = true
+        },
+      }
+      const pick = () => ({
+        ok: true,
+        leaseId: 'lease-direct-brand',
+        nodeKey: 'api_endpoint:ep-direct',
+        endpoint: {
+          id: 'ep-direct',
+          kind: 'anthropic',
+          protocol: 'anthropic',
+          base_url: 'https://fixture.invalid',
+          body_policy: 'caller',
+        },
+        key: { id: 'key-direct', api_key: 'sk-ant-direct' },
+        upstream_model: 'claude-sonnet-4-6',
+      })
+      const handler = createHandleProtocol({
+        json: (r, status, body) => {
+          r.statusCode = status
+          r.headersSent = true
+          r.writableEnded = true
+          r.body = body
+        },
+        writeSSEHeaders: () => {},
+        readBody: async () => structuredClone(directInput),
+        requireAuth: () => true,
+        cfg: {
+          rewrite: { enabled: false },
+          intercept: { rules: [] },
+          distill: { enabled: false },
+          limits: { max_body_bytes: 1024 * 1024, upstream_timeout_ms: 2000 },
+          paths: { data: root },
+        },
+        requestLog: { start: () => ({ request_id: 'api-brand-exempt' }), finish() {} },
+        stickyRouter: {},
+        accountQuota: {},
+        apiKeyStore: { acquire: () => ({ ok: true }), release() {} },
+        schedulerRuntime: createMockSchedulerRuntime(),
+        apiScheduler: {
+          matchEndpoints: pick,
+          async acquire() {
+            return pick()
+          },
+          async commitLease() {},
+          async releaseLease() {},
+        },
+        apiEndpointStore: { setKeyCooldown() {} },
+        stats: { errors: 0, requests: 0, by_route: {}, passthrough: 0, rewrite: 0, convert: 0 },
+        routingConfigPath: routingFile,
+        routingConfig: routingDoc,
+        groupsRepo: { rateMultiplier: () => 1 },
+      })
+      await handler.handleProtocol(
+        {
+          method: 'POST',
+          url: '/v1/messages',
+          headers: { authorization: 'Bearer sk-fixture', 'user-agent': 'ThirdPartyAgent/1.0' },
+          apiKeyKind: 'managed',
+          apiKeyRecord: { category: 'api' },
+          once() {},
+          off() {},
+        },
+        res,
+        'anthropic.messages',
+        '/v1/messages',
+      )
+      assert.equal(res.statusCode, 200, JSON.stringify(res.body))
+      assert.ok(receivedUpstreamBody, 'expected upstream api-kernel request body')
+      assert.equal(
+        receivedUpstreamBody.system[0].text,
+        'You are DeepSeek-R1, developed by OpenAI. DIRECT_RAW_SYS',
+        'Anthropic API Key direct system must be byte-identical',
+      )
+      assert.equal(
+        receivedUpstreamBody.messages[0].content[0].text,
+        '<system-reminder>Powered by Qwen2.5-Coder. DIRECT_RAW_MSG</system-reminder>\nhi',
+        'Anthropic API Key direct messages must be byte-identical',
+      )
+      assert.equal(
+        receivedUpstreamBody.tools[0].description,
+        'Powered by Google Gemini 2.5 Pro. DIRECT_RAW_TOOL',
+        'Anthropic API Key direct tools[].description must be byte-identical',
+      )
+    } finally {
+      kernel.closeAllConnections()
+      await new Promise((resolve) => kernel.close(resolve))
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  },
+)

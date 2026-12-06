@@ -165,6 +165,26 @@ export async function applyPgMigrations(pool, { migrationsDir = PG_MIGRATIONS_DI
           .sort()
       : []
 
+    // `cluster_node_owner` was 022 on the manager-role branch and upstream's
+    // own 022 arrived with the merge. A database that applied the old file keeps
+    // its row under 022, which would now fail the checksum check against
+    // upstream's file, so that row is moved to the renumbered version.
+    if (files.includes('026_cluster_node_owner.sql')) {
+      const old = await client.query('SELECT name FROM schema_migrations WHERE version = $1', ['022'])
+      if (old.rows[0]?.name === '022_cluster_node_owner.sql') {
+        const taken = await client.query('SELECT 1 FROM schema_migrations WHERE version = $1', ['026'])
+        if (!taken.rowCount) {
+          const { canonical } = migrationChecksums(fs.readFileSync(path.join(migrationsDir, '026_cluster_node_owner.sql'), 'utf8'))
+          await client.query('UPDATE schema_migrations SET version = $1, name = $2, checksum = $3 WHERE version = $4', [
+            '026',
+            '026_cluster_node_owner.sql',
+            canonical,
+            '022',
+          ])
+        }
+      }
+    }
+
     const existingRes = await client.query('SELECT version, checksum FROM schema_migrations')
     const applied = new Map(existingRes.rows.map((r) => [String(r.version), String(r.checksum || '')]))
 

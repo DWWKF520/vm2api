@@ -2,10 +2,12 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   evaluateGeminiQuota,
+  geminiSharedWindowQuotas,
   projectGeminiQuotaAccount,
   quotaRetryAfter,
   summarizeGeminiQuota,
 } from '../../src/lib/gemini/quota-admission.mjs'
+import { geminiSharedQuotaUtilPcts } from '../../src/lib/scheduler/scheduler-runtime.mjs'
 import { indexAccountModelCatalog, resolveUpstreamModel } from '../../src/lib/gemini/model-catalog.mjs'
 
 const now = Date.parse('2026-11-28T08:00:00Z')
@@ -266,4 +268,116 @@ test('summarizeGeminiQuota classifies agy_usage quota_groups accurately with emp
   const projected = projectGeminiQuotaAccount(flatAccount)
   assert.equal(projected.quota_groups[0].windows[0].period, '5h')
   assert.equal(summarizeGeminiQuota(flatAccount, ['gemini-4-hydrogen'], now).state, 'exhausted')
+})
+
+test('summarizeGeminiQuota ignores expired per-model leftovers once a fresh agy_usage group window covers the model', () => {
+  // The /usage probe refreshes quota_groups only; per-model quotas from an earlier model
+  // fetch stay behind with a reset time that already passed on an idle account.
+  const past = new Date(now - 3_600_000).toISOString()
+  const idleAccount = {
+    state: 'ok',
+    usage_source: 'agy_usage',
+    usage_probed_at: new Date(now - 30_000).toISOString(),
+    checked_at: new Date(now - 30_000).toISOString(),
+    model_catalog: [{ id: 'gemini-4-hydrogen-high', provider: 'google', quota_group: 'gemini' }],
+    quotas: [{ model: 'gemini-4-hydrogen-high', remaining_fraction: 1, reset_at: past }],
+    quota_groups: [
+      {
+        name: 'Gemini Models',
+        windows: [
+          { id: 'gemini-5h', period: '5h', remaining_fraction: 1, reset_at: new Date(now + 18_000_000).toISOString() },
+          {
+            id: 'gemini-weekly',
+            period: 'weekly',
+            remaining_fraction: 1,
+            reset_at: new Date(now + 6 * 86_400_000).toISOString(),
+          },
+        ],
+      },
+    ],
+  }
+  const summary = summarizeGeminiQuota(idleAccount, ['gemini-4-hydrogen-high'], now)
+  assert.equal(summary.snapshot_state, 'fresh')
+  assert.equal(summary.state, 'available')
+  assert.equal(summary.unknown_count, 0)
+
+  // Unexpired per-model quotas still count, so an exhausted model stays exhausted.
+  const future = new Date(now + 600_000).toISOString()
+  const drained = {
+    ...idleAccount,
+    quotas: [{ model: 'gemini-4-hydrogen-high', remaining_fraction: 0, reset_at: future }],
+  }
+  assert.equal(summarizeGeminiQuota(drained, ['gemini-4-hydrogen-high'], now).state, 'exhausted')
+
+  // Without a covering group window the expired leftover is still unknown.
+  const noGroups = { ...idleAccount, quota_groups: [] }
+  assert.equal(summarizeGeminiQuota(noGroups, ['gemini-4-hydrogen-high'], now).state, 'unknown')
+
+  // Non-agy snapshots keep the strict rule (expired window = unknown).
+  const { usage_source: _ignored, ...plain } = idleAccount
+  assert.equal(summarizeGeminiQuota(plain, ['gemini-4-hydrogen-high'], now).unknown_count, 1)
+})
+
+test('shared Gemini 5h/7d summaries and scheduler telemetry ignore depleted 3P buckets and preserve zero-epoch resets', () => {
+  const gemini5hReset = new Date(now + 5 * 3_600_000).toISOString()
+  const geminiWeeklyReset = new Date(now + 5 * 86_400_000).toISOString()
+  const thirdPartyWeeklyReset = new Date(now + 3 * 86_400_000).toISOString()
+  const g04LikeAccount = {
+    state: 'ok',
+    usage_source: 'agy_usage',
+    usage_probed_at: new Date(now - 30_000).toISOString(),
+    checked_at: new Date(now - 30_000).toISOString(),
+    data_at: new Date(now - 30_000).toISOString(),
+    models: ['gemini-4-hydrogen-high', 'claude-sonnet-4-6-high'],
+    quotas: [],
+    quota_groups: [
+      {
+        name: 'Gemini Models',
+        windows: [
+          { id: 'gemini-5h', period: '5h', remaining_fraction: 1.0, reset_at: gemini5hReset },
+          { id: 'gemini-weekly', period: 'weekly', remaining_fraction: 0.592, reset_at: geminiWeeklyReset },
+        ],
+      },
+      {
+        name: 'Claude and GPT models',
+        windows: [
+          { id: '3p-5h', period: '5h', remaining_fraction: 1.0, reset_at: '1970-01-01T00:00:00Z' },
+          { id: '3p-weekly', period: 'weekly', remaining_fraction: 0.0, reset_at: thirdPartyWeeklyReset },
+        ],
+      },
+    ],
+  }
+
+  // Per-model admission still blocks Claude (3P) while allowing Gemini.
+  assert.equal(evaluateGeminiQuota(g04LikeAccount, resolve('gemini-4-hydrogen'), now).exhausted, false)
+  assert.equal(evaluateGeminiQuota(g04LikeAccount, resolve('ag-claude-sonnet-4-6-high'), now).exhausted, true)
+
+  // Panel quota_status.windows must reflect Gemini shared windows (not 3p-weekly = 0).
+  const summary = summarizeGeminiQuota(g04LikeAccount, ['gemini-4-hydrogen', 'claude-sonnet-4-6'], now)
+  assert.equal(summary.state, 'partial')
+  assert.deepEqual(summary.windows, {
+    five_hour: { remaining_fraction: 1.0, reset_at: gemini5hReset },
+    weekly: { remaining_fraction: 0.592, reset_at: geminiWeeklyReset },
+  })
+
+  // Scheduler telemetry must report separate shared Gemini 5h/7d utilization (0% / 41%), never 100% from 3p-weekly.
+  assert.deepEqual(geminiSharedQuotaUtilPcts(g04LikeAccount, now), { u5: 0, u7: 41 })
+
+  // Protobuf zero-epoch reset_at on an untouched window is treated as open (not expired).
+  const untouched = {
+    quota_groups: [
+      {
+        name: 'Gemini Models',
+        windows: [
+          { id: 'gemini-5h', period: '5h', remaining_fraction: 1.0, reset_at: '1970-01-01T00:00:00Z' },
+          { id: 'gemini-weekly', period: 'weekly', remaining_fraction: 0.8, reset_at: geminiWeeklyReset },
+        ],
+      },
+    ],
+  }
+  assert.deepEqual(geminiSharedWindowQuotas(untouched, now), {
+    five_hour: { remaining_fraction: 1.0, reset_at: null },
+    weekly: { remaining_fraction: 0.8, reset_at: geminiWeeklyReset },
+  })
+  assert.deepEqual(geminiSharedQuotaUtilPcts(untouched, now), { u5: 0, u7: 20 })
 })

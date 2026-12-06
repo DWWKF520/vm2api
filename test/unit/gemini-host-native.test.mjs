@@ -54,5 +54,14 @@ test('direct Antigravity OAuth builds agy\u2019s sign-in request and exchanges t
     cwd: root,
     stdio: 'pipe',
     timeout: 12_000,
+    })
+  })
+
+test('Python host infer strips controls at the actual raw and Gemini dispatch boundary', () => {
+  execFileSync('python3', ['-B', path.join(root, 'test/unit/gemini-host-generation-config.py')], {
+    cwd: root,
+    encoding: 'utf8',
+    stdio: 'pipe',
+    timeout: 10_000,
   })
 })
