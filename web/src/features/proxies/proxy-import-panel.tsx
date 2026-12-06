@@ -46,7 +46,14 @@ function countLines(raw: string): number {
   }).length
 }
 
-export function ProxyImportPanel({ hasLocal }: { hasLocal: boolean }) {
+export function ProxyImportPanel({
+  hasLocal,
+  canAddLocal = true,
+}: {
+  hasLocal: boolean
+  /** The machine's own egress is a platform row; only administrators add it. */
+  canAddLocal?: boolean
+}) {
   const refresh = useRefreshProxies()
   const [raw, setRaw] = useState('')
   // 只决定「没写 scheme:// 前缀」的行按什么协议入库；写了前缀的以前缀为准。
@@ -147,17 +154,19 @@ export function ProxyImportPanel({ hasLocal }: { hasLocal: boolean }) {
           <Import aria-hidden='true' />
           导入{lines ? ` ${lines} 条` : ''}
         </Button>
-        <Button
-          size='sm'
-          variant='outline'
-          onClick={() => addLocal.mutate()}
-          disabled={addLocal.isPending || hasLocal}
-          loading={addLocal.isPending}
-          title='不走 SOCKS5，机器直接从所在 VPS（本机或集群节点）自己的出口上网。每台 VPS 只能有一条，带机器的额度单独算'
-        >
-          <House aria-hidden='true' />
-          {hasLocal ? '已有本地代理' : '本地代理'}
-        </Button>
+        {canAddLocal ? (
+          <Button
+            size='sm'
+            variant='outline'
+            onClick={() => addLocal.mutate()}
+            disabled={addLocal.isPending || hasLocal}
+            loading={addLocal.isPending}
+            title='不走 SOCKS5，机器直接从所在 VPS（本机或集群节点）自己的出口上网。每台 VPS 只能有一条，带机器的额度单独算'
+          >
+            <House aria-hidden='true' />
+            {hasLocal ? '已有本地代理' : '本地代理'}
+          </Button>
+        ) : null}
       </div>
       {outcome ? <ImportSummary outcome={outcome} /> : null}
     </ProxyPanel>

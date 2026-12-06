@@ -1,6 +1,7 @@
 import { useId, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { ExternalLink } from 'lucide-react'
+import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import {
   DEFAULT_GEMINI_TEST_PROMPT,
@@ -196,7 +197,10 @@ export function GeminiTestPanel({
     mutationFn: () =>
       api<GeminiEnvironment>(`${resource}/models`, { method: 'POST' }),
     onSuccess: (updated) => syncGeminiEnvironment(client, updated),
-    onError: () => client.invalidateQueries({ queryKey: GEMINI_INVENTORY_KEY }),
+    onError: (error: Error) => {
+      toast.error(error.message || '拉取模型失败，请重试。')
+      client.invalidateQueries({ queryKey: GEMINI_INVENTORY_KEY })
+    },
   })
   const modelError = pull.isError
     ? geminiError(pull.error, '拉取模型失败，请重试。')

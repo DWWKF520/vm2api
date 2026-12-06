@@ -1,10 +1,6 @@
 import { StrictMode } from 'react'
 import ReactDOM from 'react-dom/client'
-import {
-  QueryCache,
-  QueryClient,
-  QueryClientProvider,
-} from '@tanstack/react-query'
+import { QueryClientProvider } from '@tanstack/react-query'
 import {
   RouterProvider,
   createHashHistory,
@@ -12,8 +8,7 @@ import {
 } from '@tanstack/react-router'
 import { toast } from 'sonner'
 import { useAuthStore } from '@/stores/auth-store'
-import { ApiError } from '@/lib/api'
-import { handleServerError } from '@/lib/handle-server-error'
+import { createQueryClient } from '@/lib/query-client'
 import { onPanelSessionExpired } from '@/lib/session'
 import { DirectionProvider } from './context/direction-provider'
 import { FontProvider } from './context/font-provider'
@@ -29,26 +24,7 @@ onPanelSessionExpired(() => {
   }
 })
 
-const queryClient = new QueryClient({
-  defaultOptions: {
-    queries: {
-      retry: (failureCount, error) => {
-        if (error instanceof ApiError && error.status === 401) return false
-        return failureCount < 1
-      },
-      refetchOnWindowFocus: false,
-      // panel data is dashboard-grade, not live — remounting a page within
-      // this window should read cache instead of re-hitting the gateway
-      staleTime: 30_000,
-    },
-  },
-  queryCache: new QueryCache({
-    onError: (error) => {
-      if (error instanceof ApiError && error.status === 401) return
-      handleServerError(error)
-    },
-  }),
-})
+const queryClient = createQueryClient()
 
 const router = createRouter({
   routeTree,

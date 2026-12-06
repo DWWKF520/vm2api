@@ -4383,7 +4383,10 @@ export function createPanelHandler(ctx) {
           ...(credentialKey ? { credentialKey } : {}),
           ...(status ? { status } : {}),
         }
-        if (ident.role === 'user') {
+        // Owner-scoped roles (user / manager) see the credentials of the slots
+        // and Gemini accounts they own, and nothing else: a lifecycle row names
+        // the account email and its slot.
+        if (isOwnerScopedRole(ident.role)) {
           const ownerId = normalizeOwnerId(req.panelUserId)
           const visibleVms = new Set(
             filterVmsForPanel(listVms(cfg.paths.project, ctx.routingConfig), {

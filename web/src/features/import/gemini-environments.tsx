@@ -1,5 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
-import { queryOptions, useQuery, useQueryClient } from '@tanstack/react-query'
+import {
+  queryOptions,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import type {
   CredentialLifecycleAggregate,
@@ -36,6 +41,7 @@ import { Progress } from '@/components/ui/progress'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { WsTerminal } from '@/components/ws-terminal-lazy'
 import type { SupplierTag } from '@/features/afo/types'
+import { meQueryOptions } from '@/features/auth/queries'
 import { GeminiRedeemDialog } from '@/features/billing/gemini-redeem-dialog'
 import {
   buildNodePoolsIndex,
@@ -383,10 +389,62 @@ export function geminiPayloadIssue(inventory?: GeminiInventory) {
   return null
 }
 
+/**
+ * Direct mode: the host serves Gemini straight from Code Assist with no
+ * kernel. Nothing that exists only for agy applies here -- Clearcut telemetry,
+ * the Windows computer identity, the kernel version, and the agy-driven
+ * refresh and usage probe.
+ */
+export function isGeminiDirectMode(inventory?: GeminiInventory) {
+  return (
+    inventory?.payload_state === 'not_configured' &&
+    !geminiPayloadIssue(inventory)
+  )
+}
+
+/** Label for an account created without one, until Google says whose it is. */
+export function geminiAutoName(existing: number) {
+  return `Gemini 账号 ${Math.max(0, existing) + 1}`
+}
+
+/**
+ * What to do about an account that was created without a name. The account
+ * probe reports the email a few seconds after the consent is submitted, and
+ * that is the label worth keeping.
+ *
+ * - `null`: keep waiting (not authorized yet, or the email has not arrived).
+ * - `'done'`: stop waiting without renaming (gone, or named by the operator).
+ * - `{ name }`: rename to the Google account email.
+ */
+export function resolveGeminiAutoName(
+  environment:
+    Pick<GeminiEnvironment, 'name' | 'email' | 'auth_state'> | undefined,
+  placeholder: string
+): { name: string } | 'done' | null {
+  if (!environment || environment.name !== placeholder) return 'done'
+  if (environment.auth_state !== 'authorized' || !environment.email) return null
+  return { name: environment.email.slice(0, 80) }
+}
+
+/**
+ * Optimistic inventory change for a successful create. Only an
+ * `install_on_create` host installs its kernel as a side effect of that call;
+ * elsewhere -- notably direct mode -- the payload state must not be claimed
+ * from the client, or the page drops back to kernel-mode controls until the
+ * next poll.
+ */
+function installedOnCreate(current: GeminiInventory): Partial<GeminiInventory> {
+  return current.payload_state === 'install_on_create'
+    ? { payload_state: 'installed' as const }
+    : {}
+}
+
 export function GeminiStartupStatus({
   inventory,
+  direct = false,
 }: {
   inventory: GeminiInventory
+  direct?: boolean
 }) {
   if (!inventory.available)
     return (
@@ -398,9 +456,18 @@ export function GeminiStartupStatus({
       </div>
     )
   const payloadIssue = geminiPayloadIssue(inventory)
+  // The sandbox and egress prerequisites belong to agy, which direct mode
+  // never starts: on such a host they are not something to fix before importing.
+  const agyIssue = direct ? null : inventory.oauth_runtime_issue
   return (
     <div className='space-y-1 text-sm'>
       {payloadIssue ? <p role='status'>{payloadIssue}</p> : null}
+      {direct ? (
+        <p role='status'>
+          直连模式：推理直接走 Google Code
+          Assist，无需内核；交互式终端需要签名载荷与宿主沙箱。
+        </p>
+      ) : null}
       {inventory.payload_state === 'awaiting_redemption' ? (
         <p role='status'>
           CRAGGemini 内核已安装，等待兑换。请前往{' '}
@@ -440,12 +507,8 @@ export function GeminiStartupStatus({
           </p>
         )
       ) : null}
-      {inventory.oauth_runtime_issue ? (
-        <p role='status'>{OAUTH_ISSUES[inventory.oauth_runtime_issue]}</p>
-      ) : null}
-      {payloadIssue || inventory.oauth_runtime_issue ? (
-        <GeminiMaintenanceLink />
-      ) : null}
+      {agyIssue ? <p role='status'>{OAUTH_ISSUES[agyIssue]}</p> : null}
+      {payloadIssue || agyIssue ? <GeminiMaintenanceLink /> : null}
     </div>
   )
 }
@@ -637,9 +700,13 @@ function GeminiBasicPrefs({
   busy: boolean
 }) {
   const client = useQueryClient()
-  const users = useQuery(usersQueryOptions())
+  // The owner line and the pool badges read administrator routes; a manager
+  // is simply not shown them instead of being sent 403s.
+  const perms = useVmPerms()
+  const users = useQuery({ ...usersQueryOptions(), enabled: perms.admin })
   const poolsQ = useQuery({
     ...schedulerPoolsQueryOptions(),
+    enabled: perms.admin,
     retry: false,
   })
   const belongingPools = buildNodePoolsIndex(poolsQ.data).get(environment.id)
@@ -841,10 +908,12 @@ function EnvironmentData({
   environment,
   proxy,
   now,
+  direct = false,
 }: {
   environment: GeminiEnvironment
   proxy?: GeminiProxy | null
   now?: number
+  direct?: boolean
 }) {
   const account = environment.account
   const perms = useVmPerms()
@@ -961,10 +1030,13 @@ function EnvironmentData({
         <dt className='text-muted-foreground'>环境 ID</dt>
         <dd className='break-all'>{environment.id}</dd>
       </div>
-      <div>
-        <dt className='text-muted-foreground'>内核</dt>
-        <dd>{environment.kernel_version || '未上报版本'}</dd>
-      </div>
+      {/* Direct mode has no kernel by definition; "未上报版本" reads as a fault. */}
+      {direct ? null : (
+        <div>
+          <dt className='text-muted-foreground'>内核</dt>
+          <dd>{environment.kernel_version || '未上报版本'}</dd>
+        </div>
+      )}
       {environment.auth_method === 'oauth' && environment.crag_license ? (
         <div>
           <dt className='text-muted-foreground'>CRAGGemini 席位</dt>
@@ -1392,6 +1464,7 @@ export function GeminiAuthorizationChallenge({
   busy,
   onCodeChange,
   onSubmit,
+  error,
 }: {
   environmentId: string
   url: string
@@ -1399,6 +1472,7 @@ export function GeminiAuthorizationChallenge({
   busy: boolean
   onCodeChange: (value: string) => void
   onSubmit: () => void
+  error?: Error | null
 }) {
   const [copyState, setCopyState] = useState<'copied' | 'failed' | null>(null)
 
@@ -1473,9 +1547,12 @@ export function GeminiAuthorizationChallenge({
         授权后页面会显示 404，这是正常的：请把地址栏里的整条链接复制粘贴到这里，
         其中包含授权码。
       </p>
-      <Button type='submit' disabled={busy || !code.trim()}>
+      {/* Redeeming the code goes to Google through the bound proxy; a dead exit
+          holds that for its whole timeout, so the wait has to be visible. */}
+      <Button type='submit' loading={busy} disabled={!code.trim()}>
         提交授权码
       </Button>
+      {error ? <GeminiOperationError error={error} /> : null}
     </form>
   )
 }
@@ -1489,6 +1566,11 @@ export function GeminiEnvironments({
 }) {
   const isImport = !environmentId
   const client = useQueryClient()
+  const me = useQuery(meQueryOptions())
+  // Administrators reach everything, CRAG included. A manager (普通管理员)
+  // owns the accounts it imports and nothing platform-wide; the ACL withholds
+  // the rest, so offering it here would only produce 403s.
+  const isAdmin = me.data?.role === 'admin'
   const inventory = useQuery(geminiInventoryOptions())
   const proxies = useQuery({
     ...geminiProxyOptions,
@@ -1496,12 +1578,18 @@ export function GeminiEnvironments({
   })
   const geminiConfig = useQuery({
     ...geminiConfigQueryOptions(),
-    enabled: inventory.data?.available === true,
+    enabled: isAdmin && inventory.data?.available === true,
     retry: false,
   })
   const globalTelemetryEnabled = geminiConfig.data?.telemetry_enabled ?? true
   const proxyPool = proxies.data?.proxies ?? []
-  const exits = proxyPool.filter((proxy) => isGeminiProxy(proxy))
+  // A manager may exit through its own proxies or the platform's, mirroring
+  // `proxyFor` on the gateway; an administrator binds platform proxies.
+  const exitOwner =
+    me.data?.role === 'manager' ? (me.data.user_id ?? null) : null
+  const exits = proxyPool.filter((proxy) =>
+    isGeminiProxy(proxy, { ownerUserId: exitOwner })
+  )
   const busy = useGeminiBusy()
   const now = useNow(60_000)
   const [name, setName] = useState('')
@@ -1534,6 +1622,21 @@ export function GeminiEnvironments({
   const nameInput = useRef<HTMLInputElement>(null)
   const nameAutoFilled = useRef(false)
   const accountParseSeq = useRef(0)
+  // Set while an account created without a name waits for the Google email
+  // that replaces its placeholder (see resolveGeminiAutoName).
+  const [autoName, setAutoName] = useState<{
+    id: string
+    placeholder: string
+  } | null>(null)
+  // `not_configured` with no payload fault is the supported Code Assist-only
+  // mode: creating and authorizing an environment needs no kernel, because
+  // turns are served over HTTPS.
+  const directMode = isGeminiDirectMode(inventory.data)
+  // One eligible exit leaves nothing to choose, so in direct mode it is the
+  // selection; the operator only touches the dropdown to pick between several.
+  const selectedProxyId =
+    proxyId || (directMode && exits.length === 1 ? exits[0].id : '')
+  const googleSignIn = directMode && authMethod === 'oauth'
 
   const selectedImportAccount =
     accountImport?.accounts[accountImportIndex] ??
@@ -1614,6 +1717,67 @@ export function GeminiEnvironments({
     }
   }
 
+  // Not a useGeminiMutation: this runs in the background and must not lock
+  // the page's buttons behind `busy`.
+  const { mutate: renameAccount } = useMutation({
+    mutationFn: (input: { id: string; name: string }) =>
+      api<GeminiEnvironment>(
+        `${ROOT}/environments/${encodeURIComponent(input.id)}`,
+        { method: 'PATCH', body: JSON.stringify({ name: input.name }) }
+      ),
+    onSuccess: (updated) => syncGeminiEnvironment(client, updated),
+    // The placeholder is a serviceable label if this fails, and nothing about
+    // the import is lost -- so it is not worth an alert.
+    onError: () => {},
+  })
+
+  useEffect(() => {
+    if (!autoName) return
+    // The probe's email reaches the view on either field depending on how
+    // fresh the account record is.
+    const target = inventory.data?.environments.find(
+      (item) => item.id === autoName.id
+    )
+    const next = resolveGeminiAutoName(
+      target && {
+        ...target,
+        email: target.email || target.account?.email || null,
+      },
+      autoName.placeholder
+    )
+    if (!next) return
+    setAutoName(null)
+    if (next !== 'done') renameAccount({ id: autoName.id, ...next })
+  }, [autoName, inventory.data, renameAccount])
+
+  // Starts the Google sign-in and opens the consent page. The inventory is
+  // marked `authorizing` right away because the host already is: the paste
+  // form should not wait for the next poll to show up.
+  const beginAuthorization = async (id: string) => {
+    const auth = await api<Authorization>(
+      `${ROOT}/environments/${encodeURIComponent(id)}/authorization`,
+      { method: 'POST' }
+    )
+    setChallenge({ ...auth, id })
+    setCode('')
+    client.setQueryData<GeminiInventory>(
+      QUERY_KEY,
+      (current) =>
+        current && {
+          ...current,
+          environments: current.environments.map((item) =>
+            item.id === id
+              ? { ...item, auth_state: 'authorizing' as const }
+              : item
+          ),
+        }
+    )
+    // Open the consent page right away. `noopener` keeps the new tab from
+    // reaching back into the panel; what lets it past the popup blocker is the
+    // browser's activation window from the operator's click.
+    window.open(auth.url, '_blank', 'noopener,noreferrer')
+  }
+
   const operation = useGeminiMutation({
     mutationFn: async (action: {
       type:
@@ -1628,6 +1792,8 @@ export function GeminiEnvironments({
         | 'release_seat'
         | 'sync_subscription'
       id?: string
+      // On create: carry straight on to the consent page.
+      authorize?: boolean
     }) => {
       const resource = `${ROOT}/environments${action.id ? `/${encodeURIComponent(action.id)}` : ''}`
       if (action.type === 'create') {
@@ -1659,9 +1825,11 @@ export function GeminiEnvironments({
                 method: 'POST',
                 body: JSON.stringify({
                   name: itemName,
-                  proxy_id: proxyId,
+                  proxy_id: selectedProxyId,
                   auth_method: item.kind === 'api_key' ? 'api_key' : 'oauth',
-                  telemetry_enabled: telemetryEnabled,
+                  ...(directMode
+                    ? {}
+                    : { telemetry_enabled: telemetryEnabled }),
                   ...(item.kind === 'oauth'
                     ? { oauth_account: item.oauth_account }
                     : {}),
@@ -1674,7 +1842,7 @@ export function GeminiEnvironments({
                 (current) =>
                   current && {
                     ...current,
-                    payload_state: 'installed',
+                    ...installedOnCreate(current),
                     environments: [...current.environments, environment],
                   }
               )
@@ -1729,13 +1897,21 @@ export function GeminiEnvironments({
           authMethod === 'oauth_file' && importedAccount?.kind === 'oauth'
             ? importedAccount.oauth_account
             : null
+        // A Google sign-in in direct mode takes its name from Google: an
+        // operator who left it blank gets a placeholder that is swapped for
+        // the account email once the probe reports it.
+        const typedName = name.trim()
+        const placeholder =
+          action.authorize && !typedName
+            ? geminiAutoName(inventory.data?.environments.length ?? 0)
+            : null
         const environment = await api<GeminiEnvironment>(resource, {
           method: 'POST',
           body: JSON.stringify({
-            name,
-            proxy_id: proxyId,
+            name: typedName || placeholder,
+            proxy_id: selectedProxyId,
             auth_method: effectiveMethod,
-            telemetry_enabled: telemetryEnabled,
+            ...(directMode ? {} : { telemetry_enabled: telemetryEnabled }),
             ...(effectiveOAuthAccount
               ? { oauth_account: effectiveOAuthAccount }
               : {}),
@@ -1747,7 +1923,7 @@ export function GeminiEnvironments({
           (current) =>
             current && {
               ...current,
-              payload_state: 'installed',
+              ...installedOnCreate(current),
               environments: [...current.environments, environment],
             }
         )
@@ -1757,18 +1933,15 @@ export function GeminiEnvironments({
         setTelemetryEnabled(null)
         resetAccountImport()
         setCreatedId(environment.id)
+        setAutoName(placeholder ? { id: environment.id, placeholder } : null)
+        // Direct mode has nothing to set up between "create" and the consent
+        // page, so one click does both. Should the sign-in fail to start, the
+        // account still exists and keeps its own 「Google 授权」 button.
+        if (action.authorize) await beginAuthorization(environment.id)
         return
       }
       if (action.type === 'authorize' && action.id) {
-        const auth = await api<Authorization>(`${resource}/authorization`, {
-          method: 'POST',
-        })
-        setChallenge({ ...auth, id: action.id })
-        setCode('')
-        // Open the consent page right away. `noopener` keeps the new tab from
-        // reaching back into the panel; popup blockers usually allow this
-        // because it happens inside the click's task.
-        window.open(auth.url, '_blank', 'noopener,noreferrer')
+        await beginAuthorization(action.id)
         return
       }
       if (action.type === 'complete') {
@@ -1789,6 +1962,9 @@ export function GeminiEnvironments({
             ...parsed,
           }),
         })
+        // The code is redeemed at this point; the host settles the account
+        // on its next tick, which the inventory poll picks up.
+        toast.success('Google 授权已完成')
       }
       if (action.type === 'disable')
         await api(`${resource}/disable`, { method: 'POST' })
@@ -1833,14 +2009,9 @@ export function GeminiEnvironments({
   const payloadReady =
     inventory.data.payload_state === 'installed' &&
     inventory.data.release_activated !== false
-  // `not_configured` is the supported Code Assist-only mode: creating and
-  // authorizing an environment needs no kernel, because turns are served over
-  // HTTPS. Requiring a payload here greyed out the create and Google-authorize
-  // buttons on a host that works. Only a payload that exists but is unactivated
+  // Requiring a payload here greyed out the create and Google-authorize buttons
+  // on a direct host that works. Only a payload that exists but is unactivated
   // (awaiting_redemption) or damaged has to block.
-  const directMode =
-    inventory.data.payload_state === 'not_configured' &&
-    !geminiPayloadIssue(inventory.data)
   const canInstall =
     payloadReady ||
     directMode ||
@@ -1849,27 +2020,54 @@ export function GeminiEnvironments({
   const environment = inventory.data.environments.find(
     (item) => item.id === selectedId
   )
+  // Why the interactive terminal cannot start. Direct mode is handled apart:
+  // there the absence of agy is the mode itself, not a fault to report.
   const terminalUnavailable = environment?.oauth_imported
     ? '已导入 OAuth 凭据，仍需完成官方 Google 授权。'
     : environment?.proxy_ready === false
       ? '绑定的 SOCKS5 / HTTP 代理不可用。'
-      : // No kernel installed is a supported mode: inference is served straight
-        // from Code Assist and only the interactive terminal needs agy. The
-        // sandbox issue belongs here too -- it is another reason agy cannot run,
-        // not a reason inference is down.
-        inventory.data.payload_state === 'not_configured' &&
-          !geminiPayloadIssue(inventory.data)
-        ? '当前为直连模式：推理走 Code Assist，交互式终端需要安装签名载荷并在宿主机通过 prepare-gemini 准备沙箱。'
-        : geminiPayloadIssue(inventory.data) ||
-          (inventory.data.oauth_runtime_issue
-            ? OAUTH_ISSUES[inventory.data.oauth_runtime_issue]
-            : awaitingRedemption
-              ? '请先兑换 CRAGGemini 内核。'
-              : null)
+      : geminiPayloadIssue(inventory.data) ||
+        (inventory.data.oauth_runtime_issue
+          ? OAUTH_ISSUES[inventory.data.oauth_runtime_issue]
+          : awaitingRedemption
+            ? '请先兑换 CRAGGemini 内核。'
+            : null)
 
   const boundProxy = environment
     ? (proxyPool.find((item) => item.id === environment.proxy_id) ?? null)
     : null
+
+  // A rejected code is reported inside the consent form, where the operator is
+  // looking. Any other failure keeps its line below the account card, so one
+  // error is never printed twice.
+  const authorizationError =
+    operation.isError && operation.variables?.type === 'complete'
+      ? operation.error
+      : null
+  // A create that is waiting on the host must not look like a dead button.
+  const creating =
+    operation.isPending && operation.variables?.type === 'create'
+      ? operation.variables
+      : null
+
+  const authorizationForm =
+    environment &&
+    canInstall &&
+    challenge?.id === environment.id &&
+    environment.auth_state === 'authorizing' ? (
+      <GeminiAuthorizationChallenge
+        key={challenge.attempt_id}
+        environmentId={environment.id}
+        url={challenge.url}
+        code={code}
+        busy={busy}
+        onCodeChange={setCode}
+        onSubmit={() =>
+          operation.mutate({ type: 'complete', id: environment.id })
+        }
+        error={authorizationError}
+      />
+    ) : null
 
   const account = environment ? (
     <div className='space-y-4'>
@@ -1878,13 +2076,32 @@ export function GeminiEnvironments({
       {!isImport ? (
         <GeminiBasicPrefs environment={environment} busy={busy} />
       ) : null}
-      <GeminiIdentitySection
-        environment={environment}
-        proxy={boundProxy}
-        busy={busy}
-        globalTelemetryEnabled={globalTelemetryEnabled}
-      />
-      <EnvironmentData environment={environment} proxy={boundProxy} now={now} />
+      {/* Telemetry and the Windows identity only exist for agy, which direct
+          mode never runs. */}
+      {directMode ? null : (
+        <GeminiIdentitySection
+          environment={environment}
+          proxy={boundProxy}
+          busy={busy}
+          admin={isAdmin}
+          globalTelemetryEnabled={globalTelemetryEnabled}
+        />
+      )}
+      {/* In direct mode the paste field is the next thing to touch, so it
+          leads instead of sitting underneath the account data. */}
+      {directMode ? authorizationForm : null}
+      {/* On the import page a direct account shows its data once there is any:
+          until the sign-in completes every row would read "未提供". */}
+      {isImport &&
+      directMode &&
+      environment.auth_state !== 'authorized' ? null : (
+        <EnvironmentData
+          environment={environment}
+          proxy={boundProxy}
+          now={now}
+          direct={directMode}
+        />
+      )}
       <div className='flex flex-wrap gap-2'>
         {environment.auth_method !== 'api_key' ? (
           <Button
@@ -1909,7 +2126,12 @@ export function GeminiEnvironments({
                 : 'Google 授权'}
           </Button>
         ) : null}
-        {environment.auth_method === 'oauth' &&
+        {/* Both of these drive agy, so on a direct host they could never be
+            more than permanently disabled buttons. The usage probe is an
+            administrator route on top of that. */}
+        {isAdmin &&
+        !directMode &&
+        environment.auth_method === 'oauth' &&
         environment.auth_state === 'authorized' ? (
           <Button
             type='button'
@@ -1930,8 +2152,9 @@ export function GeminiEnvironments({
             探测额度 (agy /usage)
           </Button>
         ) : null}
-        {environment.auth_state === 'authorized' ||
-        environment.auth_state === 'reauth_required' ? (
+        {!directMode &&
+        (environment.auth_state === 'authorized' ||
+          environment.auth_state === 'reauth_required') ? (
           <Button
             type='button'
             variant='outline'
@@ -1945,7 +2168,8 @@ export function GeminiEnvironments({
             刷新数据
           </Button>
         ) : null}
-        {isCragSubscription && cragSub?.sync_pending ? (
+        {/* CRAG subscriptions and seats are platform billing. */}
+        {isAdmin && isCragSubscription && cragSub?.sync_pending ? (
           <Button
             type='button'
             variant='outline'
@@ -1955,7 +2179,8 @@ export function GeminiEnvironments({
             继续同步订阅
           </Button>
         ) : null}
-        {isCragSubscription &&
+        {isAdmin &&
+        isCragSubscription &&
         environment.auth_method === 'oauth' &&
         !environment.crag_license?.valid &&
         !cragLicenseSeatActionBlocked(environment.crag_license?.code) ? (
@@ -1973,7 +2198,8 @@ export function GeminiEnvironments({
               : '绑定 CRAG 席位'}
           </Button>
         ) : null}
-        {isCragSubscription &&
+        {isAdmin &&
+        isCragSubscription &&
         environment.auth_method === 'oauth' &&
         environment.crag_license?.valid &&
         environment.crag_license.scope === 'host' &&
@@ -1989,7 +2215,10 @@ export function GeminiEnvironments({
             释放 CRAG 席位
           </Button>
         ) : null}
-        {!isImport && isCragSubscription && !cragSub?.sync_pending ? (
+        {!isImport &&
+        isAdmin &&
+        isCragSubscription &&
+        !cragSub?.sync_pending ? (
           <>
             <GeminiRedeemDialog
               mode='crag_subscription'
@@ -2039,7 +2268,13 @@ export function GeminiEnvironments({
           </Button>
         )}
       </div>
-      {environment.auth_method === 'oauth' &&
+      {/* Direct mode has no interactive terminal by design, so there is nothing
+          to report here; the status line at the top says what the mode is.
+          Elsewhere the terminal is an administrator route, so a manager is not
+          offered one and is not told it failed to start. */}
+      {!directMode &&
+      isAdmin &&
+      environment.auth_method === 'oauth' &&
       environment.auth_state === 'authorized' ? (
         terminalUnavailable ? (
           <p role='status' className='text-sm text-muted-foreground'>
@@ -2053,21 +2288,7 @@ export function GeminiEnvironments({
           />
         )
       ) : null}
-      {canInstall &&
-      challenge?.id === environment.id &&
-      environment.auth_state === 'authorizing' ? (
-        <GeminiAuthorizationChallenge
-          key={challenge.attempt_id}
-          environmentId={environment.id}
-          url={challenge.url}
-          code={code}
-          busy={busy}
-          onCodeChange={setCode}
-          onSubmit={() =>
-            operation.mutate({ type: 'complete', id: environment.id })
-          }
-        />
-      ) : null}
+      {directMode ? null : authorizationForm}
     </div>
   ) : null
 
@@ -2078,16 +2299,25 @@ export function GeminiEnvironments({
     >
       {isImport ? (
         <p className='text-sm text-muted-foreground'>
-          在宿主机创建环境，不创建虚拟机。必须绑定 SOCKS5 / HTTP 代理（支持 IPv4
-          或域名，不支持 IPv6 / HTTPS 代理）。已有账号在{' '}
+          {directMode ? (
+            <>
+              无需安装内核：选好出口代理、完成 Google
+              授权即可调度，不创建虚拟机。
+            </>
+          ) : (
+            '在宿主机创建环境，不创建虚拟机。'
+          )}
+          必须绑定 SOCKS5 / HTTP 代理（支持 IPv4 或域名，不支持 IPv6 / HTTPS
+          代理）。已有账号在{' '}
           <Link to='/vm' className='text-primary underline'>
             虚拟机
           </Link>{' '}
           管理。
         </p>
       ) : null}
-      <GeminiStartupStatus inventory={inventory.data} />
-      {isImport && isCragSubscription && cragSub?.sync_pending ? (
+      <GeminiStartupStatus inventory={inventory.data} direct={directMode} />
+      {/* Redeeming and buying CRAG is platform billing. */}
+      {isAdmin && isImport && isCragSubscription && cragSub?.sync_pending ? (
         <div>
           <Button
             type='button'
@@ -2100,7 +2330,7 @@ export function GeminiEnvironments({
           </Button>
         </div>
       ) : null}
-      {isImport ? (
+      {isAdmin && isImport ? (
         <div className='flex flex-wrap items-center gap-2'>
           <GeminiRedeemDialog
             mode={isCragSubscription ? 'crag_subscription' : 'legacy_release'}
@@ -2136,7 +2366,8 @@ export function GeminiEnvironments({
           className='space-y-3'
           onSubmit={(event) => {
             event.preventDefault()
-            if (canInstall) operation.mutate({ type: 'create' })
+            if (canInstall)
+              operation.mutate({ type: 'create', authorize: googleSignIn })
           }}
         >
           <fieldset className='space-y-2'>
@@ -2185,17 +2416,23 @@ export function GeminiEnvironments({
             <Label htmlFor='gemini-name'>
               {authMethod === 'oauth_file' && batchImport
                 ? '环境名称前缀（可选）'
-                : '环境名称'}
+                : googleSignIn
+                  ? '环境名称（可选）'
+                  : '环境名称'}
             </Label>
             <Input
               ref={nameInput}
               id='gemini-name'
-              required={!(authMethod === 'oauth_file' && batchImport)}
+              required={
+                !(authMethod === 'oauth_file' && batchImport) && !googleSignIn
+              }
               maxLength={80}
               placeholder={
                 authMethod === 'oauth_file' && batchImport
                   ? '留空则按账号邮箱或标识自动命名'
-                  : undefined
+                  : googleSignIn
+                    ? '留空则授权后按 Google 账号邮箱命名'
+                    : undefined
               }
               value={name}
               onChange={(event) => {
@@ -2363,7 +2600,9 @@ export function GeminiEnvironments({
             </div>
           ) : authMethod === 'oauth' ? (
             <p className='text-sm text-muted-foreground'>
-              创建后打开 Google 授权页，再粘贴授权码或回调链接。
+              {googleSignIn
+                ? '点击后立即打开 Google 授权页，把浏览器地址栏里的完整回调链接粘贴回来即可。'
+                : '创建后打开 Google 授权页，再粘贴授权码或回调链接。'}
             </p>
           ) : null}
           <div className='space-y-2'>
@@ -2372,7 +2611,7 @@ export function GeminiEnvironments({
               id='gemini-proxy'
               className='block w-full rounded-md border bg-background p-2 text-sm'
               required
-              value={proxyId}
+              value={selectedProxyId}
               onChange={(event) => setProxyId(event.target.value)}
             >
               <option value=''>选择 SOCKS5 / HTTP 代理</option>
@@ -2383,20 +2622,26 @@ export function GeminiEnvironments({
               ))}
             </select>
           </div>
-          <div className='space-y-1.5'>
-            <span className='block text-sm font-medium'>Clearcut 遥测</span>
-            <GeminiTelemetryTriState
-              value={telemetryEnabled}
-              onChange={setTelemetryEnabled}
-              disabled={operation.isPending}
-              ariaLabel='新环境 Clearcut 遥测策略'
-              globalEnabled={globalTelemetryEnabled}
-            />
-            <p className='text-xs text-muted-foreground'>
-              基于每账号独立原生 Windows 电脑指纹与 installation_id
-              聚合，默认跟随全局配置，创建后可在账号详情单独覆写。
-            </p>
-          </div>
+          {/* Clearcut telemetry is agy's; a direct host never runs it, so the
+              switch would promise something it cannot deliver. */}
+          {directMode ? null : (
+            <div className='space-y-1.5'>
+              <span className='block text-sm font-medium'>Clearcut 遥测</span>
+              <GeminiTelemetryTriState
+                value={telemetryEnabled}
+                onChange={setTelemetryEnabled}
+                disabled={operation.isPending}
+                ariaLabel='新环境 Clearcut 遥测策略'
+                // The global setting is an administrator read; a manager is
+                // told "follows the global" without being told what it is.
+                globalEnabled={isAdmin ? globalTelemetryEnabled : undefined}
+              />
+              <p className='text-xs text-muted-foreground'>
+                基于每账号独立原生 Windows 电脑指纹与 installation_id
+                聚合，默认跟随全局配置，创建后可在账号详情单独覆写。
+              </p>
+            </div>
+          )}
           {proxies.isError ? <p role='alert'>读取代理列表失败。</p> : null}
           {batchImportSummary ? (
             <p role='status' className='text-sm text-muted-foreground'>
@@ -2405,23 +2650,32 @@ export function GeminiEnvironments({
           ) : null}
           <Button
             type='submit'
+            aria-busy={creating ? true : undefined}
             disabled={
               busy ||
               !canInstall ||
-              (!(authMethod === 'oauth_file' && batchImport) && !name.trim()) ||
+              (!googleSignIn &&
+                !(authMethod === 'oauth_file' && batchImport) &&
+                !name.trim()) ||
               (authMethod === 'api_key' && !apiKey.trim()) ||
               (authMethod === 'oauth_file' &&
                 ((!accountFile && !accountText.trim()) ||
                   Boolean(accountImportError) ||
                   !selectedImportAccount)) ||
-              !exits.some((proxy) => proxy.id === proxyId)
+              !exits.some((proxy) => proxy.id === selectedProxyId)
             }
           >
-            {authMethod === 'oauth_file'
-              ? batchImport && (accountImport?.accounts.length ?? 0) > 1
-                ? `批量验证并导入 ${accountImport?.accounts.length ?? 0} 个账号`
-                : '验证并导入账号'
-              : '创建 Gemini 环境'}
+            {creating
+              ? creating.authorize
+                ? '正在创建账号并打开 Google 授权页…'
+                : '正在创建…'
+              : authMethod === 'oauth_file'
+                ? batchImport && (accountImport?.accounts.length ?? 0) > 1
+                  ? `批量验证并导入 ${accountImport?.accounts.length ?? 0} 个账号`
+                  : '验证并导入账号'
+                : googleSignIn
+                  ? 'Google 授权并导入'
+                  : '创建 Gemini 环境'}
           </Button>
         </form>
       ) : !environment ? (
@@ -2429,7 +2683,7 @@ export function GeminiEnvironments({
           Gemini 环境已删除或不可用。
         </p>
       ) : null}
-      {operation.isError ? (
+      {operation.isError && !authorizationError ? (
         <GeminiOperationError error={operation.error} />
       ) : null}
       {environment && !isImport ? (

@@ -44,6 +44,7 @@ import {
 import { VmAssignOwnerDialog } from '@/features/vm/vm-assign-owner-dialog'
 import { VmDetailCard } from '@/features/vm/vm-detail-card'
 import { canReclaimVm, patchVmOwner } from '@/features/vm/vm-owner'
+import { vmPermsFor } from '@/features/vm/vm-perms'
 import { VmSeats } from '@/features/vm/vm-rack-blade'
 import { VmReauthDialog } from '@/features/vm/vm-reauth-dialog'
 import { VmRecoveryDialog } from '@/features/vm/vm-recovery-dialog'
@@ -302,11 +303,14 @@ export function VmActionsProvider({
   const liveGeminiTarget = geminiTarget
     ? (byId(geminiTarget.vm.id) ?? geminiTarget.vm)
     : null
+  // A manager opens its own Gemini accounts the same way; everything inside
+  // the dialog is already scoped to what that role may do.
+  const seesGemini = vmPermsFor(me.data?.role).gemini
 
   return (
     <VmActionsContext.Provider value={actions}>
       {children}
-      {isAdmin && geminiTarget && liveGeminiTarget ? (
+      {seesGemini && geminiTarget && liveGeminiTarget ? (
         <Dialog open onOpenChange={(open) => !open && setGeminiTarget(null)}>
           <DialogContent className='max-h-[85dvh] overflow-y-auto sm:max-w-2xl'>
             <DialogHeader className='space-y-2'>

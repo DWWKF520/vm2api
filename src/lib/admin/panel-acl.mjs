@@ -4,7 +4,8 @@ import { cragShopRoute, geminiCragShopRoute } from './crag-shop.mjs'
  * Panel RBAC.
  *
  *   admin    — full console + user management
- *   manager  — 普通管理员：only the VMs it owns + import; no platform-wide data
+ *   manager  — 普通管理员：the VMs, proxies and Gemini accounts it owns + import;
+ *              no platform-wide data, and no API-key management
  *   super    — overview / cluster / logs / statistics + VM page (schedule only)
  *   user     — tenant: vm (view, no reauth) / keys / billing / logs / statistics
  */
@@ -36,14 +37,14 @@ export const PANEL_VIEWS = [
 // 订阅 CRAG（含 CRAG 商城）只对超级管理员开放：租户/普通管理员/运维都不再看到入口。
 const ROLE_VIEWS = {
   user: ['vm', 'keys', 'billing', 'logs', 'statistics'],
-  manager: ['vm', 'import', 'keys', 'billing', 'logs', 'statistics'],
+  manager: ['vm', 'import', 'proxies', 'billing', 'logs', 'statistics'],
   super: ['overview', 'cluster', 'logs', 'statistics', 'vm'],
   admin: PANEL_VIEWS.slice(),
 }
 
 const ROLE_CAPS = {
   user: ['panel.read', 'vm.read', 'vm.schedule', 'vm.create', 'keys.write', 'billing.read'],
-  manager: ['panel.read', 'vm.read', 'vm.schedule', 'vm.create', 'vm.import', 'vm.write', 'keys.write', 'billing.read'],
+  manager: ['panel.read', 'vm.read', 'vm.schedule', 'vm.create', 'vm.import', 'vm.write', 'billing.read'],
   super: ['panel.read', 'vm.read', 'vm.schedule'],
   admin: ['*'],
 }
@@ -234,18 +235,80 @@ function managerVmPathAllowed(method, path) {
   return false
 }
 
+/**
+ * 普通管理员管理自己导入的代理：增删改、测通、测地理、启停、绑/解绑自己的槽位。
+ * 代理池设置、批量探测和本地代理是平台级的，仍只属于管理员。按 id 寻址的
+ * 接口都先过面板入口的 denyIfUserMissesProxy，别人的代理一律 404。
+ */
 function managerProxyPathAllowed(method, path) {
   if (method === 'GET' && path === '/api/panel/proxies') return true
   if (method === 'POST' && path === '/api/panel/proxies/import') return true
-  return method === 'POST' && /^\/api\/panel\/proxies\/[^/]+\/(?:bind|unbind)$/.test(path)
+  if (
+    method === 'POST' &&
+    /^\/api\/panel\/proxies\/[^/]+\/(?:bind|unbind|probe|geo|enable|disable|reveal)$/.test(path)
+  )
+    return true
+  if (method === 'DELETE' && /^\/api\/panel\/proxies\/[^/]+$/.test(path)) return true
+  // `[^/]+` also matches "config", and the pool settings route shares the method.
+  return method === 'PUT' && /^\/api\/panel\/proxies\/(?!config$)[^/]+$/.test(path)
+}
+
+/**
+ * 普通管理员导入 Gemini：只开放「自己名下的环境」这一层。归属校验由
+ * gemini/routes.mjs 在 handler 里完成，别人的环境一律 404。平台级接口——全局
+ * 配置、守护进程、CRAG 订阅与席位、内核、指纹重置、用量探测、属主与供应商
+ * 指派——不在其中。交互式终端和虚拟机的 shell 一样不对普通管理员开放。
+ */
+const MANAGER_GEMINI_ENV_ACTIONS = new Set([
+  '', // the environment itself: GET / PATCH / DELETE
+  'authorization',
+  'concurrency',
+  'disable',
+  'refresh',
+  'schedulable',
+  'prefs',
+  'recover',
+  'health',
+  'stats',
+  'proxy',
+  'proxy/probe',
+  'models',
+  'test-chat',
+])
+const GEMINI_ENVIRONMENTS_PREFIX = '/api/panel/gemini/environments/'
+
+function managerGeminiPathAllowed(method, path) {
+  if (method === 'GET' && path === '/api/panel/gemini') return true
+  if (method === 'POST' && path === '/api/panel/gemini/environments') return true
+  // Only what sits under the environments collection is addressable; anything
+  // else on this prefix is a platform route.
+  if (!path.startsWith(GEMINI_ENVIRONMENTS_PREFIX)) return false
+  const rest = path.slice(GEMINI_ENVIRONMENTS_PREFIX.length)
+  const sep = rest.indexOf('/')
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(sep === -1 ? rest : rest.slice(0, sep))) return false
+  const parts = (sep === -1 ? '' : rest.slice(sep + 1)).split('/')
+  // `proxy/probe` is one action that happens to contain a slash.
+  const slashed = parts.length > 1 ? `${parts[0]}/${parts[1]}` : null
+  const action = slashed && MANAGER_GEMINI_ENV_ACTIONS.has(slashed) ? slashed : parts[0]
+  // The environment itself only answers GET / PATCH / DELETE.
+  if (action === '' && !['GET', 'PATCH', 'DELETE'].includes(method)) return false
+  if (!MANAGER_GEMINI_ENV_ACTIONS.has(action)) return false
+  // Below an action only a test-chat run is ever addressed (status / cancel).
+  const below = parts.slice(action.includes('/') ? 2 : 1).filter(Boolean)
+  return below.length === 0 || (action === 'test-chat' && below.length === 1)
 }
 
 function isManagerAllowed(method, path) {
+  // API keys are issued by administrators: the console has no keys page for
+  // this role, and the endpoints are closed to match.
+  if (path.startsWith('/api/panel/api-keys')) return false
   if (isUserAllowed(method, path)) return true
   // 账号额度/消耗：handler 按 owner 收窄到自己的槽位。
   if (method === 'GET' && path === '/api/panel/usage') return true
   if (path.startsWith('/api/panel/vms')) return managerVmPathAllowed(method, path)
   if (path.startsWith('/api/panel/proxies')) return managerProxyPathAllowed(method, path)
+  if (path === '/api/panel/gemini' || path.startsWith('/api/panel/gemini/'))
+    return managerGeminiPathAllowed(method, path)
   return false
 }
 
@@ -336,6 +399,9 @@ export function mePayload(req) {
   const ident = panelIdentity(req)
   return {
     user: ident.user,
+    // The account's own id -- what `owner_user_id` on slots and proxies
+    // carries, and what the owner-scoped parts of the console filter by.
+    ...(req?.panelUserId ? { user_id: String(req.panelUserId) } : {}),
     role: ident.role,
     views: viewsForRole(ident.role),
     capabilities: capabilitiesForRole(ident.role),

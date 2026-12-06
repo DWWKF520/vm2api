@@ -20,7 +20,7 @@ test('CRAG subscriptions are open to the super administrator only', () => {
   assert.deepEqual(viewsForRole('manager'), [
     'vm',
     'import',
-    'keys',
+    'proxies',
     'billing',
     'logs',
     'statistics',
@@ -206,13 +206,147 @@ test('manager can import and manage owned slots but not platform routes', () => 
     ['POST', '/api/panel/vms/vm-01/migration'],
     ['PATCH', '/api/panel/vms/vm-01/owner'],
     ['PUT', '/api/panel/test-schedule/default'],
-    ['POST', '/api/panel/proxies/px-1/probe'],
     ['GET', '/api/panel/vms/vm-01/oauth/refresh'],
     ['POST', '/api/panel/vms/fleet-update'],
     ['POST', '/api/panel/vms/reconcile-fingerprints'],
     ['POST', '/api/panel/vms/slot-policy'],
   ]) {
     assert.equal(authorizePanelRoute(method, p, 'manager').ok, false, `manager ${method} ${p}`)
+  }
+})
+
+test('manager manages the proxies it imported; pool settings and bulk probes stay admin-only', () => {
+  const manager = (method, p) => authorizePanelRoute(method, p, 'manager').ok
+  for (const [method, p] of [
+    ['PUT', '/api/panel/proxies/px-1'],
+    ['DELETE', '/api/panel/proxies/px-1'],
+    ['POST', '/api/panel/proxies/px-1/probe'],
+    ['POST', '/api/panel/proxies/px-1/geo'],
+    ['POST', '/api/panel/proxies/px-1/enable'],
+    ['POST', '/api/panel/proxies/px-1/disable'],
+    ['POST', '/api/panel/proxies/px-1/reveal'],
+  ]) {
+    assert.equal(manager(method, p), true, `manager ${method} ${p}`)
+  }
+  // Every one of these is a platform-wide lever, or would act on someone
+  // else's row.
+  for (const [method, p] of [
+    ['GET', '/api/panel/proxies/config'],
+    ['PUT', '/api/panel/proxies/config'],
+    ['POST', '/api/panel/proxies/probe'],
+    ['POST', '/api/panel/proxies/geo'],
+    ['POST', '/api/panel/proxies/local'],
+  ]) {
+    assert.equal(manager(method, p), false, `manager ${method} ${p}`)
+  }
+  // A tenant never sees proxies at all.
+  assert.equal(authorizePanelRoute('GET', '/api/panel/proxies', 'user').ok, false)
+  assert.equal(authorizePanelRoute('PUT', '/api/panel/proxies/px-1', 'user').ok, false)
+})
+
+test('manager has no keys page and no key endpoints', () => {
+  assert.equal(canViewPage('manager', 'keys'), false)
+  assert.equal(canViewPage('manager', 'proxies'), true)
+  assert.equal(hasCapability('manager', 'keys.write'), false)
+  for (const [method, p] of [
+    ['GET', '/api/panel/api-keys'],
+    ['POST', '/api/panel/api-keys'],
+    ['PATCH', '/api/panel/api-keys/key_a'],
+    ['DELETE', '/api/panel/api-keys/key_a'],
+    ['POST', '/api/panel/api-keys/key_a/reveal'],
+  ]) {
+    assert.equal(authorizePanelRoute(method, p, 'manager').ok, false, `manager ${method} ${p}`)
+    // The tenant keeps managing its own keys.
+    assert.equal(authorizePanelRoute(method, p, 'user').ok, true, `user ${method} ${p}`)
+  }
+})
+
+test('manager imports Gemini accounts for itself only; platform Gemini routes stay admin-only', () => {
+  const manager = (method, p) => authorizePanelRoute(method, p, 'manager').ok
+  const env = '/api/panel/gemini/environments/gem-01'
+  for (const [method, p] of [
+    ['GET', '/api/panel/gemini'],
+    ['POST', '/api/panel/gemini/environments'],
+    ['GET', env],
+    ['PATCH', env],
+    ['DELETE', env],
+    ['POST', `${env}/authorization`],
+    ['PUT', `${env}/authorization`],
+    ['POST', `${env}/disable`],
+    ['POST', `${env}/refresh`],
+    ['PATCH', `${env}/prefs`],
+    ['PUT', `${env}/concurrency`],
+    ['POST', `${env}/schedulable`],
+    ['POST', `${env}/recover`],
+    ['GET', `${env}/health`],
+    ['GET', `${env}/stats`],
+    ['PUT', `${env}/proxy`],
+    ['POST', `${env}/proxy/probe`],
+    ['POST', `${env}/models`],
+    ['POST', `${env}/test-chat`],
+    ['GET', `${env}/test-chat/run-1`],
+    ['DELETE', `${env}/test-chat/run-1`],
+  ]) {
+    assert.equal(manager(method, p), true, `manager ${method} ${p}`)
+  }
+  // Ownership, suppliers, CRAG seats and licences, the fingerprint, the
+  // interactive terminal, usage probes and everything above the environment.
+  for (const [method, p] of [
+    ['POST', env],
+    ['PATCH', `${env}/owner`],
+    ['POST', `${env}/supplier`],
+    ['POST', `${env}/usage`],
+    ['POST', `${env}/fingerprint/reset`],
+    ['POST', `${env}/terminal-ticket`],
+    ['POST', `${env}/import`],
+    ['GET', `${env}/crag-license`],
+    ['POST', `${env}/crag-license/bind`],
+    ['POST', `${env}/crag-license/release`],
+    ['GET', `${env}/test-chat/run-1/extra`],
+    ['GET', '/api/panel/gemini/config'],
+    ['PATCH', '/api/panel/gemini/config'],
+    ['GET', '/api/panel/gemini/daemon-status'],
+    ['POST', '/api/panel/gemini/daemon-action'],
+    ['GET', '/api/panel/gemini/crag-subscription'],
+    ['POST', '/api/panel/gemini/crag-subscription/redeem'],
+    ['POST', '/api/panel/gemini/payload/redeem'],
+    ['POST', '/api/panel/gemini/usage-probe'],
+    ['GET', '/api/panel/gemini/maintenance'],
+    ['GET', '/api/panel/gemini/environments'],
+  ]) {
+    assert.equal(manager(method, p), false, `manager ${method} ${p}`)
+    assert.equal(authorizePanelRoute(method, p, 'admin').ok, true, `admin ${method} ${p}`)
+  }
+  // Nothing outside the environments collection is reachable by any method --
+  // including paths whose tail happens to survive being read as an id.
+  for (const p of [
+    '/api/panel/gemini/config',
+    '/api/panel/gemini/daemon-status',
+    '/api/panel/gemini/daemon-action',
+    '/api/panel/gemini/tool-description-rules',
+    '/api/panel/gemini/tool-description-rules/preview',
+    '/api/panel/gemini/usage-probe',
+    '/api/panel/gemini/maintenance',
+    '/api/panel/gemini/maintenance/sandbox',
+    '/api/panel/gemini/crag-subscription',
+    '/api/panel/gemini/crag-subscription/orders',
+    '/api/panel/gemini/crag-subscription/redeem',
+    '/api/panel/gemini/crag-shop',
+    '/api/panel/gemini/crag-shop/quote',
+    '/api/panel/gemini/payload/redeem',
+    '/api/panel/gemini/environment',
+    '/api/panel/gemini/environments/',
+    '/api/panel/gemini/environments//stats',
+  ]) {
+    for (const method of ['GET', 'POST', 'PUT', 'PATCH', 'DELETE']) {
+      assert.equal(manager(method, p), false, `manager ${method} ${p}`)
+    }
+  }
+  // Tenants and ops never reach Gemini through the panel.
+  for (const role of ['user', 'super']) {
+    assert.equal(authorizePanelRoute('GET', '/api/panel/gemini', role).ok, false, role)
+    assert.equal(authorizePanelRoute('POST', '/api/panel/gemini/environments', role).ok, false, role)
+    assert.equal(authorizePanelRoute('DELETE', env, role).ok, false, role)
   }
 })
 
@@ -433,6 +567,23 @@ test('credentials/lifecycles GET is allowed for all roles and filters by slot_id
   assert.equal(aliceOtherSlot.status, 200)
   assert.equal(aliceOtherSlot.body.data.total, 0)
   assert.deepEqual(aliceOtherSlot.body.data.lifecycles, [])
+
+  // 普通管理员 owns its slots the same way a tenant does; it never gets the
+  // platform-wide list the way super and admin do.
+  const managerAll = await callLifecycles('', { role: 'manager', userId: 'u-alice' })
+  assert.equal(managerAll.status, 200)
+  assert.equal(managerAll.body.data.total, 1)
+  assert.equal(managerAll.body.data.lifecycles[0].slot_id, 'vm-01')
+
+  const managerForeign = await callLifecycles('?slot_id=vm-02', { role: 'manager', userId: 'u-alice' })
+  assert.equal(managerForeign.status, 200)
+  assert.equal(managerForeign.body.data.total, 0)
+  assert.deepEqual(managerForeign.body.data.lifecycles, [])
+
+  const managerNothing = await callLifecycles('', { role: 'manager', userId: 'u-nobody' })
+  assert.equal(managerNothing.status, 200)
+  assert.equal(managerNothing.body.data.total, 0)
+  assert.deepEqual(managerNothing.body.data.lifecycles, [])
 })
 
 test('Gemini usage-probe endpoints are strictly admin-only', () => {

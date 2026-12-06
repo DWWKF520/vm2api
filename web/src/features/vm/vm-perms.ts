@@ -23,6 +23,8 @@ export type VmPerms = {
   proxy: boolean
   /** DELETE /vms/:id（仅管理员）。 */
   remove: boolean
+  /** 导入并管理自己名下的 Gemini 账号（管理员、普通管理员）。 */
+  gemini: boolean
 }
 
 const NONE: VmPerms = {
@@ -36,6 +38,7 @@ const NONE: VmPerms = {
   credential: false,
   proxy: false,
   remove: false,
+  gemini: false,
 }
 
 /** 角色未知（me 还没回来）时一律不放行，避免先发一批 403。 */
@@ -54,10 +57,12 @@ export function vmPermsFor(
       credential: true,
       proxy: true,
       remove: true,
+      gemini: true,
     }
   }
   if (role === 'manager') {
     // 普通管理员：只管理自己的号，能改凭证/出口/删除，但看不到全局看板。
+    // Gemini 同理——只看、只动自己导入的账号。
     return {
       ...NONE,
       known: true,
@@ -68,6 +73,7 @@ export function vmPermsFor(
       credential: true,
       proxy: true,
       remove: true,
+      gemini: true,
     }
   }
   if (role === 'user') {

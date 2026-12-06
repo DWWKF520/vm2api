@@ -19,6 +19,7 @@ describe('vmPermsFor follows panel-acl roles', () => {
       credential: true,
       proxy: true,
       remove: true,
+      gemini: true,
     })
   })
 
@@ -35,6 +36,7 @@ describe('vmPermsFor follows panel-acl roles', () => {
     expect(p.credential).toBe(false)
     expect(p.proxy).toBe(false)
     expect(p.remove).toBe(false)
+    expect(p.gemini).toBe(false)
   })
 
   it('manager manages its own slots, including credentials and deletion', () => {
@@ -49,6 +51,8 @@ describe('vmPermsFor follows panel-acl roles', () => {
       credential: true,
       proxy: true,
       remove: true,
+      // It imports Gemini accounts for itself; ownership is checked server-side.
+      gemini: true,
     })
   })
 
@@ -64,6 +68,7 @@ describe('vmPermsFor follows panel-acl roles', () => {
       credential: false,
       proxy: true,
       remove: false,
+      gemini: false,
     })
   })
 

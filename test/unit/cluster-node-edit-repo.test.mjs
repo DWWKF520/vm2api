@@ -31,7 +31,7 @@ function setup(t, secret) {
     }
   })
   const db = new DatabaseSync(':memory:')
-  for (const file of ['026_cluster_nodes.sql', '069_cluster_node_owner.sql']) {
+  for (const file of ['026_cluster_nodes.sql', '081_cluster_node_owner.sql']) {
     db.exec(fs.readFileSync(new URL(`../../src/lib/db/migrations/${file}`, import.meta.url), 'utf8'))
   }
   t.after(() => db.close())

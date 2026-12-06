@@ -109,6 +109,16 @@ export function geminiProxyOptionLabel(proxy: GeminiProxy): string {
   }
   if (region) parts.push(region)
   if (latency) parts.push(latency)
+  // A row nobody has probed yet has said nothing about whether it works. It is
+  // still offered for binding, and binding a dead one is what makes a Google
+  // sign-in wait out its timeout -- so the choice is labelled for what it is.
+  if (
+    !latency &&
+    String(proxy.status || '')
+      .trim()
+      .toLowerCase() === 'unknown'
+  )
+    parts.push('未探测')
   if (id && !parts.includes(id)) parts.push(id)
   return parts.join(' · ') || id
 }

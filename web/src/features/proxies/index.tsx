@@ -112,8 +112,11 @@ export function ProxiesPage() {
     ...proxiesQueryOptions(),
     enabled: !!me.data && !tenant,
   })
-  // 测通、测地理、启停、绑定、池设置都是管理员接口。租户不开放代理。
-  const canManage = me.data?.role === 'admin'
+  const isAdmin = me.data?.role === 'admin'
+  // 测通、测地理、启停、编辑、删除、绑/解绑：普通管理员对自己的代理同样可用，
+  // 归属由网关校验（别人的代理对它不存在）。代理池设置、批量探测和本地代理是
+  // 平台级的，仍只属于管理员。租户不开放代理。
+  const canManage = isAdmin || me.data?.role === 'manager'
   const { list: vms } = useVmIndex()
   const refresh = useRefreshProxies()
   const [hover] = useState(createProxyHover)
@@ -472,7 +475,7 @@ export function ProxiesPage() {
       title={VIEW_TITLES.proxies}
       extra={
         <div className='flex flex-wrap items-center gap-2'>
-          {canManage ? (
+          {isAdmin ? (
             <>
               <ProxyBulkActions empty={!list.length} />
               <Button
@@ -687,7 +690,10 @@ export function ProxiesPage() {
             />
           ) : (
             <div className='min-h-0 flex-1 overflow-y-auto p-4'>
-              <ProxyImportPanel hasLocal={list.some(proxyIsControlLocal)} />
+              <ProxyImportPanel
+                hasLocal={list.some(proxyIsControlLocal)}
+                canAddLocal={isAdmin}
+              />
             </div>
           )}
         </SheetContent>

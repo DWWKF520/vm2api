@@ -191,7 +191,7 @@ test('node platform comes from uname -s and the darwin host stats parse like /pr
 
 test('platform is stored per node without touching the edit version', () => {
   const db = new DatabaseSync(':memory:')
-  for (const name of ['026_cluster_nodes.sql', '040_cluster_node_platform.sql', '069_cluster_node_owner.sql']) {
+  for (const name of ['026_cluster_nodes.sql', '040_cluster_node_platform.sql', '081_cluster_node_owner.sql']) {
     db.exec(fs.readFileSync(new URL(`../../src/lib/db/migrations/${name}`, import.meta.url), 'utf8'))
   }
   const repo = new ClusterNodesRepo(db)

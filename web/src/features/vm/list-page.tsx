@@ -274,8 +274,14 @@ export function VmListPage() {
   const me = useQuery(meQueryOptions())
   const vmsQ = useQuery(vmsListQueryOptions(5000))
   const isAdmin = me.data?.role === 'admin'
-  const gemini = useQuery({ ...geminiInventoryOptions(), enabled: isAdmin })
-  const proxies = useQuery({ ...proxiesQueryOptions(), enabled: isAdmin })
+  // 普通管理员导入的 Gemini 账号同样是它名下的槽位；清单由网关按属主收窄，
+  // 平台级的信息（订阅、席位）不会出现在里面。
+  const seesGemini = vmPermsFor(me.data?.role).gemini
+  const gemini = useQuery({
+    ...geminiInventoryOptions(),
+    enabled: seesGemini,
+  })
+  const proxies = useQuery({ ...proxiesQueryOptions(), enabled: seesGemini })
   const schedulerPools = useQuery({
     ...schedulerPoolsQueryOptions(),
     enabled: isAdmin,
@@ -417,7 +423,7 @@ export function VmListPage() {
       }),
     [vmsQ.data?.items]
   )
-  const geminiInventory = isAdmin ? gemini.data : undefined
+  const geminiInventory = seesGemini ? gemini.data : undefined
   const geminiNeedsMaintenance =
     gemini.isError ||
     (geminiInventory &&
@@ -547,7 +553,7 @@ export function VmListPage() {
         </span>
       ) : null}
       <VmThemeSwitch theme={vmTheme} onChange={setVmTheme} />
-      {isAdmin ? (
+      {seesGemini ? (
         <Button asChild size={isOpsTheme ? 'sm' : 'default'} variant='outline'>
           <Link to='/import' search={{ tab: 'gemini' }}>
             导入 Gemini
@@ -575,7 +581,7 @@ export function VmListPage() {
         error={vmsQ.error}
         skeleton={<VmListSkeleton />}
       >
-        {isAdmin && kind === 'gemini' && gemini.isError ? (
+        {seesGemini && kind === 'gemini' && gemini.isError ? (
           <div className='mb-3 space-y-1'>
             <p role='alert' className='text-sm text-destructive'>
               读取 Gemini 环境失败，可前往设置诊断宿主服务。
@@ -614,7 +620,7 @@ export function VmListPage() {
             vms={slots}
             kind={kind}
             onChange={setKind}
-            showGemini={isAdmin}
+            showGemini={seesGemini}
           />
           <Separator orientation='vertical' className='mx-1 h-5' />
           <Input

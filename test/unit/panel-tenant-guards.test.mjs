@@ -185,6 +185,74 @@ test('tenant proxy import cannot bind a slot it does not own', async (t) => {
   )
 })
 
+test('manager manages only the proxies it imported', async (t) => {
+  const root = makeProject(t)
+  const calls = []
+  const proxies = [
+    { id: 'px-mine', enabled: true, status: 'ok', owner_user_id: 'u-1' },
+    { id: 'px-other', enabled: true, status: 'ok', owner_user_id: 'u-2' },
+    // A platform row has no owner at all.
+    { id: 'px-platform', enabled: true, status: 'ok' },
+  ]
+  const row = (id) => proxies.find((p) => p.id === id)
+  const proxyPool = {
+    // The pool guard reads the live store, not the public snapshot.
+    state: { proxies },
+    snapshot: () => ({ proxies }),
+    setEnabled(id, on) {
+      calls.push(['setEnabled', id, on])
+      return { ok: true, proxy: row(id) }
+    },
+    async probeById(id) {
+      calls.push(['probe', id])
+      return { ok: true, probe: {} }
+    },
+    remove(id) {
+      calls.push(['remove', id])
+      return { ok: true, removed: row(id) }
+    },
+    update(id, patch) {
+      calls.push(['update', id, patch])
+      return { ok: true, proxy: row(id) }
+    },
+    getProxyByIdWithAuth(id) {
+      calls.push(['reveal', id])
+      return row(id)
+    },
+  }
+  const attempts = [
+    ['DELETE', '/api/panel/proxies/ID', {}],
+    ['PUT', '/api/panel/proxies/ID', { label: 'renamed' }],
+    ['POST', '/api/panel/proxies/ID/probe', {}],
+    ['POST', '/api/panel/proxies/ID/geo', {}],
+    ['POST', '/api/panel/proxies/ID/enable', {}],
+    ['POST', '/api/panel/proxies/ID/disable', {}],
+    ['POST', '/api/panel/proxies/ID/reveal', {}],
+    ['POST', '/api/panel/proxies/ID/bind', { vm_id: 'vm-x' }],
+  ]
+  // Someone else's row and a platform row are both "not found", and the
+  // refusal happens before the pool is touched at all.
+  for (const [method, template, body] of attempts) {
+    for (const id of ['px-other', 'px-platform']) {
+      calls.length = 0
+      const out = await makeHandler(root, MANAGER, body, { proxyPool }).call(method, template.replace('ID', id))
+      assert.equal(out.status, 404, `manager ${method} ${id}`)
+      assert.deepEqual(calls, [], `manager ${method} ${id} must not reach the pool`)
+    }
+  }
+
+  calls.length = 0
+  const own = await makeHandler(root, MANAGER, {}, { proxyPool }).call('POST', '/api/panel/proxies/px-mine/enable')
+  assert.equal(own.status, 200, JSON.stringify(own.body))
+  assert.deepEqual(calls, [['setEnabled', 'px-mine', true]])
+
+  // An administrator keeps the whole pool, platform rows included.
+  calls.length = 0
+  const admin = await makeHandler(root, ADMIN, {}, { proxyPool }).call('POST', '/api/panel/proxies/px-platform/disable')
+  assert.equal(admin.status, 200, JSON.stringify(admin.body))
+  assert.deepEqual(calls, [['setEnabled', 'px-platform', false]])
+})
+
 function keyFixture(t) {
   const root = makeProject(t)
   claudeVm(root, 'vm-mine', 'u-1')

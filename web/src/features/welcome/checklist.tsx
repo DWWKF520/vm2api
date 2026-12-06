@@ -42,7 +42,11 @@ export function WelcomeChecklist({
   payload: OnboardingPayload
   views?: string[] | null
 }) {
-  const action = useOnboardingAction()
+  const action = useOnboardingAction({
+    // On the hook, not on mutate(): the global mutation floor
+    // (lib/query-client) only recognises hook-level handlers as "reported".
+    onError: (error: Error) => toast.error(error.message),
+  })
   const known = payload.steps.filter(
     (step): step is { id: OnboardingStepId; done: boolean } =>
       isOnboardingStepId(step.id)
@@ -63,7 +67,6 @@ export function WelcomeChecklist({
               : '已跳过引导'
         )
       },
-      onError: (error: Error) => toast.error(error.message),
     })
   }
 

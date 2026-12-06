@@ -4,6 +4,8 @@ export type PanelRole = 'admin' | 'super' | 'manager' | 'user'
 
 export type MeResponse = {
   user: string
+  /** 账号自己的 id，即槽位、代理上 `owner_user_id` 的取值。 */
+  user_id?: string
   role: PanelRole
   views?: string[]
   capabilities?: string[]

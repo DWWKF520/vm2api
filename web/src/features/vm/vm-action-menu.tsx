@@ -142,13 +142,16 @@ export function VmActionMenu({
             </DropdownMenuItem>
           ) : null}
           <DropdownMenuSeparator />
-          <DropdownMenuItem
-            disabled={!canUsage || usageProbe.isPending}
-            onSelect={() => usageProbe.mutate(vm)}
-          >
-            <Gauge />
-            探测额度 (agy /usage)
-          </DropdownMenuItem>
+          {/* The agy usage probe is an administrator route. */}
+          {admin ? (
+            <DropdownMenuItem
+              disabled={!canUsage || usageProbe.isPending}
+              onSelect={() => usageProbe.mutate(vm)}
+            >
+              <Gauge />
+              探测额度 (agy /usage)
+            </DropdownMenuItem>
+          ) : null}
           <DropdownMenuItem
             disabled={!canRefresh || actions.refreshingId === vm.id}
             onSelect={() => actions.refreshToken(vm)}

@@ -29,6 +29,7 @@ import { ActiveUsageAction } from '@/features/vm/active-usage-action'
 import { ClaudeResetActions } from '@/features/vm/claude-reset-actions'
 import { OpenaiQuotaActions } from '@/features/vm/openai-quota-actions'
 import { riskFg, UsageMeter } from '@/features/vm/usage-meter'
+import { useVmPerms } from '@/features/vm/vm-perms'
 import { vmWindows, type WindowReadout } from '@/features/vm/vm-rack-model'
 import type { WindowTiming } from '@/features/vm/window-timing'
 
@@ -180,6 +181,8 @@ export function ClaudeQuotaObservations({ vm, now }: { vm: Vm; now: number }) {
 function GeminiQuotaActions({ vm }: { vm: Vm }) {
   const qc = useQueryClient()
   const busy = useGeminiBusy()
+  // The agy usage probe is an administrator route.
+  const admin = useVmPerms().admin
   const env = vm.gemini
   const action = useGeminiMutation({
     mutationFn: async (kind: 'usage' | 'refresh' | 'models') => {
@@ -223,23 +226,25 @@ function GeminiQuotaActions({ vm }: { vm: Vm }) {
       onClick={(event) => event.stopPropagation()}
       onKeyDown={(event) => event.stopPropagation()}
     >
-      <Button
-        type='button'
-        size='sm'
-        variant='ghost'
-        className='h-6 gap-1 px-1.5 text-[11px] text-muted-foreground'
-        disabled={busy || !canUsage}
-        loading={action.isPending && action.variables === 'usage'}
-        title={
-          canUsage
-            ? '通过 agy /usage 探测当前账号最新可用额度'
-            : '仅已授权且代理就绪的 OAuth 账号支持 agy /usage 探测'
-        }
-        onClick={() => action.mutate('usage')}
-      >
-        <Gauge className='size-3' />
-        探测额度
-      </Button>
+      {admin ? (
+        <Button
+          type='button'
+          size='sm'
+          variant='ghost'
+          className='h-6 gap-1 px-1.5 text-[11px] text-muted-foreground'
+          disabled={busy || !canUsage}
+          loading={action.isPending && action.variables === 'usage'}
+          title={
+            canUsage
+              ? '通过 agy /usage 探测当前账号最新可用额度'
+              : '仅已授权且代理就绪的 OAuth 账号支持 agy /usage 探测'
+          }
+          onClick={() => action.mutate('usage')}
+        >
+          <Gauge className='size-3' />
+          探测额度
+        </Button>
+      ) : null}
       <Button
         type='button'
         size='sm'

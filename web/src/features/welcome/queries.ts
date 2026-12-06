@@ -2,6 +2,7 @@ import {
   queryOptions,
   useMutation,
   useQueryClient,
+  type UseMutationOptions,
 } from '@tanstack/react-query'
 import { api } from '@/lib/api'
 import { hasSession } from '@/lib/session'
@@ -18,7 +19,12 @@ export function onboardingQueryOptions(enabled = hasSession()) {
   })
 }
 
-export function useOnboardingAction() {
+type OnboardingActionOptions = Pick<
+  UseMutationOptions<OnboardingPayload, Error, OnboardingActionInput>,
+  'onError'
+>
+
+export function useOnboardingAction(options: OnboardingActionOptions = {}) {
   const queryClient = useQueryClient()
   return useMutation({
     mutationFn: (input: OnboardingActionInput) =>
@@ -31,5 +37,6 @@ export function useOnboardingAction() {
     onSuccess: (data) => {
       queryClient.setQueryData(ONBOARDING_KEY, data)
     },
+    ...options,
   })
 }

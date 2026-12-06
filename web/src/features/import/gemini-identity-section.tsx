@@ -272,11 +272,14 @@ export function GeminiIdentitySection({
   environment,
   proxy,
   busy,
+  admin = true,
   globalTelemetryEnabled = true,
 }: {
   environment: GeminiEnvironment
   proxy?: GeminiProxy | null
   busy: boolean
+  /** Regenerating the fingerprint is an administrator route. */
+  admin?: boolean
   globalTelemetryEnabled?: boolean
 }) {
   const client = useQueryClient()
@@ -358,45 +361,47 @@ export function GeminiIdentitySection({
             {effectiveTelemetry ? '遥测生效：开启' : '遥测生效：关闭'}
           </Badge>
         </div>
-        <AlertDialog open={resetDialogOpen} onOpenChange={setResetDialogOpen}>
-          <AlertDialogTrigger asChild>
-            <Button
-              type='button'
-              size='sm'
-              variant='outline'
-              className='h-7 gap-1 px-2.5 text-xs'
-              disabled={controlsDisabled}
-            >
-              <RotateCcw className='size-3' />
-              重置硬件指纹
-            </Button>
-          </AlertDialogTrigger>
-          <AlertDialogContent>
-            <AlertDialogHeader>
-              <AlertDialogTitle>确认重置硬件指纹？</AlertDialogTitle>
-              <AlertDialogDescription>
-                将为账号「{environment.name || environment.id}
-                」重新生成一套全新的原生 {platformLabel} 电脑特征（hostname、MAC
-                地址、硬件标识）与新的{' '}
-                installation_id，并重载宿主实例；绑定的出口代理与地理配置保持不变。
-              </AlertDialogDescription>
-            </AlertDialogHeader>
-            <AlertDialogFooter>
-              <AlertDialogCancel disabled={resetFingerprint.isPending}>
-                取消
-              </AlertDialogCancel>
-              <AlertDialogAction
-                disabled={resetFingerprint.isPending}
-                onClick={(event) => {
-                  event.preventDefault()
-                  resetFingerprint.mutate(undefined)
-                }}
+        {admin ? (
+          <AlertDialog open={resetDialogOpen} onOpenChange={setResetDialogOpen}>
+            <AlertDialogTrigger asChild>
+              <Button
+                type='button'
+                size='sm'
+                variant='outline'
+                className='h-7 gap-1 px-2.5 text-xs'
+                disabled={controlsDisabled}
               >
-                {resetFingerprint.isPending ? '重置中…' : '确认重置'}
-              </AlertDialogAction>
-            </AlertDialogFooter>
-          </AlertDialogContent>
-        </AlertDialog>
+                <RotateCcw className='size-3' />
+                重置硬件指纹
+              </Button>
+            </AlertDialogTrigger>
+            <AlertDialogContent>
+              <AlertDialogHeader>
+                <AlertDialogTitle>确认重置硬件指纹？</AlertDialogTitle>
+                <AlertDialogDescription>
+                  将为账号「{environment.name || environment.id}
+                  」重新生成一套全新的原生 {platformLabel}{' '}
+                  电脑特征（hostname、MAC 地址、硬件标识）与新的{' '}
+                  installation_id，并重载宿主实例；绑定的出口代理与地理配置保持不变。
+                </AlertDialogDescription>
+              </AlertDialogHeader>
+              <AlertDialogFooter>
+                <AlertDialogCancel disabled={resetFingerprint.isPending}>
+                  取消
+                </AlertDialogCancel>
+                <AlertDialogAction
+                  disabled={resetFingerprint.isPending}
+                  onClick={(event) => {
+                    event.preventDefault()
+                    resetFingerprint.mutate(undefined)
+                  }}
+                >
+                  {resetFingerprint.isPending ? '重置中…' : '确认重置'}
+                </AlertDialogAction>
+              </AlertDialogFooter>
+            </AlertDialogContent>
+          </AlertDialog>
+        ) : null}
       </div>
 
       <div className='flex flex-wrap items-center justify-between gap-2 rounded-md border bg-muted/20 px-3 py-2.5'>
@@ -537,9 +542,12 @@ export function GeminiIdentitySection({
           ) : null}
         </div>
       ) : (
+        // Only an administrator holds the reset button, so only an
+        // administrator is pointed at it.
         <p className='rounded-md border border-dashed px-3 py-2 text-xs text-muted-foreground'>
-          尚未生成原生 Windows
-          电脑指纹摘要；刷新账号或点击「重置硬件指纹」后自动生成。
+          尚未生成原生 Windows 电脑指纹摘要；刷新账号
+          {admin ? '或点击「重置硬件指纹」' : ''}
+          后自动生成。
         </p>
       )}
     </section>

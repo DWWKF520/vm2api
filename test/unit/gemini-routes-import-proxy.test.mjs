@@ -18,7 +18,7 @@ const baseEnv = {
   auth_method: 'oauth',
 }
 
-function makePanel({ proxies = [], callHost, owners = new Map() }) {
+function makePanel({ proxies = [], callHost, owners = new Map(), detectGeo, identityFactory }) {
   const response = { setHeader() {} }
   const proxyPool = () => ({
     snapshot: ({ ownerUserId = null } = {}) => ({
@@ -31,6 +31,7 @@ function makePanel({ proxies = [], callHost, owners = new Map() }) {
       const hit = proxies.find((p) => p.id === id)
       return hit ? { ...hit, url: hit.url } : null
     },
+    ...(detectGeo ? { detectGeo } : {}),
   })
   const geminiOwnersRepo = {
     getOwner: (id) => owners.get(id) ?? null,
@@ -44,6 +45,7 @@ function makePanel({ proxies = [], callHost, owners = new Map() }) {
     proxyPool,
     geminiOwnersRepo,
     callHost,
+    ...(identityFactory ? { identityFactory } : {}),
   })
   return (method, pathname, body) => panel({ method, pathname, body }, response, pathname)
 }
@@ -1014,4 +1016,164 @@ test('Gemini panel integrates slotRegistry g-XX carry across replacement import 
   assert.equal(deleted.status, 200)
   assert.equal(slotRegistry.getByRawId('gemini-bbbbbbbbbbbbbbbbbbbbbbbb').active, false)
   assert.equal(lifecycleTracker.getSlotLifecycleSummary('gemini:gemini-bbbbbbbbbbbbbbbbbbbbbbbb'), null)
+})
+
+// A stand-in for the native identity tool: enough shape for the route to carry
+// the result to the host, and no dependency on bin/kin-computer.
+const fakeIdentityFactory = {
+  createUnifiedComputerIdentity: ({ proxyGeo }) => ({
+    profile: {
+      schema_version: 1,
+      platform: 'windows',
+      fingerprint_rev: 1,
+      egress: { geo: { source: proxyGeo ? 'proxy_geo' : 'fallback_random' } },
+      device: { installation_id: 'fixture-installation' },
+    },
+    systemFiles: {},
+  }),
+  syncUnifiedIdentityNetwork: ({ existingProfile, proxyGeo }) => ({
+    profile: {
+      ...existingProfile,
+      egress: { ...existingProfile.egress, geo: { source: proxyGeo ? 'proxy_geo' : 'fallback_random' } },
+    },
+    systemFiles: {},
+  }),
+  readComputerProfile: () => null,
+}
+
+test('a kernel-less host gets no computer identity and makes no exit lookup on create or rebind', async () => {
+  // The computer identity is the device agy presents, and nothing but agy
+  // reads it. Building it looks up the exit's location through the bound
+  // proxy, and on a proxy that does not answer that is two full geo timeouts
+  // inside the operator's request -- for a fingerprint nothing will ever use.
+  const proxies = ['px-unprobed', 'px-other'].map((id, index) => ({
+    id,
+    enabled: true,
+    // A freshly added proxy stays `unknown` until its first probe and is
+    // still offered for binding, which is exactly when this stalled.
+    status: 'unknown',
+    owner_user_id: null,
+    url: `socks5h://203.0.113.${50 + index}:1080`,
+  }))
+  const lookups = []
+  const hostOps = []
+  const createBodies = []
+  let stored = null
+  const run = makePanel({
+    proxies,
+    identityFactory: fakeIdentityFactory,
+    detectGeo: async (id) => {
+      lookups.push(id)
+      return { ok: false, error: 'geo_transport_error:The user aborted a request.' }
+    },
+    callHost: async (operation, payload) => {
+      hostOps.push(operation)
+      if (operation === 'list') return { payload_state: 'not_configured', environments: [] }
+      if (operation === 'create') {
+        createBodies.push(payload)
+        stored = {
+          ...baseEnv,
+          id: 'gemini-direct',
+          proxy_id: payload.proxy_id,
+          name: payload.name,
+          auth_state: 'unverified',
+          // A profile left over from before the host lost its kernel.
+          computer_profile: { schema_version: 1, platform: 'windows', egress: { geo: {} } },
+          payload_state: 'not_configured',
+        }
+        return stored
+      }
+      if (operation === 'get') return stored
+      if (operation === 'proxy-bind') return { ...stored, proxy_id: payload.proxy_id }
+      return {}
+    },
+  })
+
+  const created = await run('POST', `${root}/environments`, {
+    name: 'direct',
+    proxy_id: 'px-unprobed',
+    auth_method: 'oauth',
+  })
+  assert.equal(created.status, 200)
+  assert.equal(createBodies.length, 1)
+  assert.equal('computer_profile' in createBodies[0], false)
+  assert.equal('telemetry_enabled' in createBodies[0], false)
+
+  const rebound = await run('PUT', `${root}/environments/gemini-direct/proxy`, { proxy_id: 'px-other' })
+  assert.equal(rebound.status, 200)
+
+  assert.deepEqual(lookups, [])
+  // The host is asked what it is before anything is built on its behalf.
+  assert.ok(hostOps.indexOf('list') < hostOps.indexOf('create'))
+})
+
+test('an exit whose location lookup just failed is not looked up again right away', async () => {
+  // Where agy does run the identity is still built, but a dead exit fails
+  // slowly (the full timeout, IPv4 then IPv6), so a create that follows on the
+  // same proxy must not pay for that again within the backoff window.
+  const geoFailure = {
+    ip: null,
+    country: null,
+    error: 'geo_transport_error:The user aborted a request.',
+  }
+  const proxies = [
+    {
+      id: 'px-just-failed',
+      enabled: true,
+      status: 'ok',
+      owner_user_id: null,
+      url: 'socks5h://203.0.113.60:1080',
+      geo: { ...geoFailure, checked_at: new Date(Date.now() - 5_000).toISOString() },
+    },
+    {
+      id: 'px-failed-earlier',
+      enabled: true,
+      status: 'ok',
+      owner_user_id: null,
+      url: 'socks5h://203.0.113.61:1080',
+      geo: { ...geoFailure, checked_at: new Date(Date.now() - 10 * 60_000).toISOString() },
+    },
+  ]
+  const lookups = []
+  const createBodies = []
+  const run = makePanel({
+    proxies,
+    identityFactory: fakeIdentityFactory,
+    detectGeo: async (id) => {
+      lookups.push(id)
+      return { ok: false, error: 'geo_transport_error:The user aborted a request.' }
+    },
+    callHost: async (operation, payload) => {
+      if (operation === 'list') return { payload_state: 'installed', environments: [] }
+      if (operation === 'create') {
+        createBodies.push(payload)
+        return {
+          ...baseEnv,
+          id: payload.id,
+          proxy_id: payload.proxy_id,
+          name: payload.name,
+          computer_profile: payload.computer_profile,
+        }
+      }
+      return {}
+    },
+  })
+
+  const recent = await run('POST', `${root}/environments`, {
+    name: 'recent',
+    proxy_id: 'px-just-failed',
+    auth_method: 'oauth',
+  })
+  assert.equal(recent.status, 200)
+  assert.deepEqual(lookups, [])
+  // Still a kernel host, so the identity exists -- from the 3-region fallback.
+  assert.equal(createBodies[0].computer_profile.egress.geo.source, 'fallback_random')
+
+  const earlier = await run('POST', `${root}/environments`, {
+    name: 'earlier',
+    proxy_id: 'px-failed-earlier',
+    auth_method: 'oauth',
+  })
+  assert.equal(earlier.status, 200)
+  assert.deepEqual(lookups, ['px-failed-earlier'])
 })

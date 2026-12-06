@@ -8,8 +8,11 @@ import {
   GeminiAuthorizationChallenge,
   GeminiEnvironments,
   GeminiOperationError,
+  geminiAutoName,
   geminiPayloadIssue,
+  isGeminiDirectMode,
   parseGeminiAuthorizationInput,
+  resolveGeminiAutoName,
   type GeminiEnvironment,
   type GeminiInventory,
 } from './gemini-environments'
@@ -445,6 +448,54 @@ test('Gemini authorization challenge exposes copyable link alongside open action
   expect(html).toContain('rel="noreferrer"')
 })
 
+test('a rejected authorization code is spelled out inside the consent form', () => {
+  const render = (error?: Error | null) =>
+    renderToStaticMarkup(
+      <GeminiAuthorizationChallenge
+        environmentId='gemini-one'
+        url='https://accounts.google.com/o/oauth2/auth?state=s1'
+        code='4/0WrongCode'
+        busy={false}
+        onCodeChange={() => {}}
+        onSubmit={() => {}}
+        error={error}
+      />
+    )
+  const rejected = render(
+    new ApiError(
+      'Google 拒绝了这个授权码：它可能已过期、已被使用，或来自另一次授权。',
+      400,
+      'gemini_authorization_rejected'
+    )
+  )
+  expect(rejected.match(/role="alert"/g)).toHaveLength(1)
+  expect(rejected).toContain('Google 拒绝了这个授权码')
+  // The line follows the submit button, which is where the operator looks.
+  expect(rejected.indexOf('role="alert"')).toBeGreaterThan(
+    rejected.indexOf('提交授权码')
+  )
+  expect(render()).not.toContain('role="alert"')
+})
+
+test('redeeming the code shows its wait instead of a dead button', () => {
+  // The exchange goes to Google through the bound proxy; a dead exit holds it
+  // for its whole timeout, and a button that merely went grey read as a hang.
+  const html = renderToStaticMarkup(
+    <GeminiAuthorizationChallenge
+      environmentId='gemini-one'
+      url='https://accounts.google.com/o/oauth2/auth?state=s1'
+      code='4/0SomeCode'
+      busy
+      onCodeChange={() => {}}
+      onSubmit={() => {}}
+    />
+  )
+  expect(html).toContain('aria-busy="true"')
+  expect(html).toContain('animate-spin')
+  const submit = html.match(/<button[^>]*type="submit"[^>]*>/)?.[0]
+  expect(submit).toContain('disabled=""')
+})
+
 test('GeminiOperationError renders remediation guidance and maintenance link for host launch failures', () => {
   const client = new QueryClient()
   client.setQueryData(['panel', 'me'], { role: 'admin' })
@@ -506,6 +557,20 @@ test('geminiProxyOptionLabel displays IP/host, distinct exit IP, region, latency
       port: 1080,
     })
   ).toBe('45.67.89.10:1080 · px-4a07ab03')
+
+  // A row nobody has probed cannot vouch for itself. It is still offered for
+  // binding, and binding a dead one is what made a sign-in wait out a timeout.
+  expect(
+    geminiProxyOptionLabel({
+      ...base,
+      id: 'px-fresh',
+      status: 'unknown',
+      latency_ms: null,
+      label: null,
+      host: '45.67.89.11',
+      port: 1080,
+    })
+  ).toBe('45.67.89.11:1080 · 未探测 · px-fresh')
 
   // Direct IPv4 with matching geo.ip avoids duplicating IP while showing region and latency
   expect(
@@ -1290,6 +1355,147 @@ test('a kernel-less direct host is not treated as a payload fault', () => {
   ).toContain('校验失败')
 })
 
+// What the live direct host reports: no kernel, no CRAG, and an AppArmor
+// restriction that only matters to the agy sandbox inference never enters.
+const DIRECT_HOST = {
+  payload_state: 'not_configured',
+  payload_issue: 'gemini_payload_source_missing',
+  release_activated: false,
+  oauth_runtime_issue: 'gemini_sandbox_apparmor_restricted',
+} satisfies Partial<GeminiInventory>
+
+test('direct mode is the kernel-less host and nothing else', () => {
+  const base = { available: true, environments: [] } as GeminiInventory
+  expect(isGeminiDirectMode({ ...base, ...DIRECT_HOST })).toBe(true)
+  expect(isGeminiDirectMode({ ...base, payload_state: 'not_configured' })).toBe(
+    true
+  )
+  // A payload that exists but is damaged is a fault, not direct mode.
+  expect(
+    isGeminiDirectMode({
+      ...base,
+      payload_state: 'not_configured',
+      payload_issue: 'gemini_payload_incomplete',
+    })
+  ).toBe(false)
+  for (const payload_state of [
+    'installed',
+    'install_on_create',
+    'awaiting_redemption',
+    'invalid',
+    'unknown',
+  ] as const) {
+    expect(isGeminiDirectMode({ ...base, payload_state })).toBe(false)
+  }
+  expect(isGeminiDirectMode(undefined)).toBe(false)
+})
+
+test('a nameless account is renamed to its Google email once the probe reports it', () => {
+  const placeholder = geminiAutoName(2)
+  expect(placeholder).toBe('Gemini 账号 3')
+  // Still waiting on the consent.
+  expect(
+    resolveGeminiAutoName(
+      { name: placeholder, email: null, auth_state: 'authorizing' },
+      placeholder
+    )
+  ).toBeNull()
+  // Authorized, but the account probe has not reported the email yet.
+  expect(
+    resolveGeminiAutoName(
+      { name: placeholder, email: null, auth_state: 'authorized' },
+      placeholder
+    )
+  ).toBeNull()
+  expect(
+    resolveGeminiAutoName(
+      {
+        name: placeholder,
+        email: 'someone@gmail.com',
+        auth_state: 'authorized',
+      },
+      placeholder
+    )
+  ).toEqual({ name: 'someone@gmail.com' })
+  // Named by the operator meanwhile, or deleted: leave it alone.
+  expect(
+    resolveGeminiAutoName(
+      {
+        name: '我的账号',
+        email: 'someone@gmail.com',
+        auth_state: 'authorized',
+      },
+      placeholder
+    )
+  ).toBe('done')
+  expect(resolveGeminiAutoName(undefined, placeholder)).toBe('done')
+  // The backend caps a display name at 80 characters.
+  const longEmail = `${'a'.repeat(90)}@gmail.com`
+  expect(
+    resolveGeminiAutoName(
+      { name: placeholder, email: longEmail, auth_state: 'authorized' },
+      placeholder
+    )
+  ).toEqual({ name: longEmail.slice(0, 80) })
+})
+
+test('direct-mode import is one step: name optional, no telemetry, no kernel', () => {
+  const html = showGemini(true, 'import', 'oauth', DIRECT_HOST)
+  expect(html).toContain('Google 授权并导入')
+  expect(html).toContain('环境名称（可选）')
+  expect(html).toContain('留空则授权后按 Google 账号邮箱命名')
+  expect(html).toContain('无需安装内核')
+  expect(html).toContain('直连模式')
+  expect(html).not.toContain('Clearcut 遥测')
+  expect(html).not.toContain('创建 Gemini 环境')
+  expect(html).not.toMatch(/<input[^>]*id="gemini-name"[^>]*required/)
+  // The sandbox restriction belongs to agy; it is not something to fix before
+  // a direct import, and saying so was what made a working host look broken.
+  expect(html).not.toContain('AppArmor')
+  expect(html).not.toContain('设置 → Gemini 维护')
+  // The fixture has exactly one eligible exit, so it is already the selection
+  // and the form is submittable without touching anything.
+  expect(html).toMatch(/<option[^>]*value="px-one"[^>]*selected=""/)
+  const submit = html.match(/<button[^>]*type="submit"[^>]*>(.*?)<\/button>/)
+  // Button wraps its label in a span and always carries `disabled:` utility
+  // classes; only the label and the actual disabled attribute matter.
+  expect(submit?.[1]).toContain('Google 授权并导入')
+  expect(submit?.[0]).not.toMatch(/\sdisabled=""/)
+})
+
+test('kernel-mode import keeps the environment form it always had', () => {
+  // Direct mode is the exception; a host with a kernel is unchanged.
+  const html = showGemini(true, 'import', 'oauth', {
+    payload_state: 'installed',
+    release_activated: true,
+  })
+  expect(html).toContain('创建 Gemini 环境')
+  expect(html).toContain('Clearcut 遥测')
+  expect(html).toContain('在宿主机创建环境')
+  expect(html).not.toContain('Google 授权并导入')
+  expect(html).toMatch(/<input[^>]*id="gemini-name"[^>]*required/)
+  // Several eligible exits are the operator's choice, not a default.
+  expect(html).not.toMatch(/<option[^>]*value="px-one"[^>]*selected=""/)
+})
+
+test('a direct account shows what the mode can do and none of what agy would need', () => {
+  const html = showGemini(true, 'vm', 'oauth', DIRECT_HOST)
+  expect(html).toContain('直连模式')
+  expect(html).toContain('fixture@example.test')
+  expect(html).toContain('重新授权')
+  expect(html).toContain('fixture-project')
+  expect(html).not.toContain('设备指纹与 Clearcut 遥测')
+  expect(html).not.toContain('>内核<')
+  expect(html).not.toContain('未上报版本')
+  // No agy means no terminal, and "暂时无法启动" made a working account read
+  // as a failure.
+  expect(html).not.toContain('暂时无法启动 Gemini')
+  // Both drive agy and could never be more than permanently disabled here.
+  expect(html).not.toContain('探测额度 (agy /usage)')
+  expect(html).not.toContain('刷新数据')
+  expect(html).not.toContain('AppArmor')
+})
+
 test('authorization input accepts a bare code or the full callback URL', () => {
   // A bare code stays a bare code: nothing to validate beyond its shape.
   expect(parseGeminiAuthorizationInput('  4/0Abco6UkExampleCode_-~  ')).toEqual(
@@ -1318,4 +1524,163 @@ test('authorization input accepts a bare code or the full callback URL', () => {
   ]) {
     expect(parseGeminiAuthorizationInput(bad), bad).toBeNull()
   }
+})
+
+/**
+ * 普通管理员 (manager): it imports Gemini for itself. The gateway only ever
+ * lists and accepts its own accounts, so the page has to match -- and must not
+ * offer the administrator controls whose endpoints the role cannot call.
+ */
+function managerClient(
+  status: Partial<GeminiInventory>,
+  environments: GeminiEnvironment[] = []
+) {
+  const client = new QueryClient()
+  client.setQueryData(['panel', 'me'], {
+    role: 'manager',
+    user: 'mgr',
+    user_id: 'u-mgr',
+  })
+  client.setQueryData(['panel', 'gemini-environments'], {
+    available: true,
+    ...status,
+    environments,
+  })
+  client.setQueryData(['panel', 'gemini-egress-options'], {
+    proxies: [
+      {
+        id: 'px-platform',
+        label: '平台代理',
+        enabled: true,
+        status: 'ok',
+        kind: 'socks5',
+        address_family: 4,
+      },
+      {
+        id: 'px-mine',
+        label: '我的代理',
+        enabled: true,
+        status: 'ok',
+        kind: 'socks5',
+        address_family: 4,
+        owner_user_id: 'u-mgr',
+      },
+      {
+        id: 'px-theirs',
+        label: '别人的代理',
+        enabled: true,
+        status: 'ok',
+        kind: 'socks5',
+        address_family: 4,
+        owner_user_id: 'u-other',
+      },
+    ],
+  })
+  return client
+}
+
+test('a manager imports Gemini through its own or the platform proxies, without the administrator controls', () => {
+  const html = renderToStaticMarkup(
+    <QueryClientProvider client={managerClient(DIRECT_HOST)}>
+      <GeminiEnvironments />
+    </QueryClientProvider>
+  )
+  expect(html).toContain('Google 授权并导入')
+  expect(html).toContain('平台代理')
+  expect(html).toContain('我的代理')
+  // Someone else's exit is not offered, mirroring `proxyFor` on the gateway.
+  expect(html).not.toContain('别人的代理')
+  // CRAG is platform billing; the routes behind these are closed to the role.
+  expect(html).not.toContain('购买 CRAGGemini 订阅')
+  expect(html).not.toContain('兑换')
+})
+
+test('a manager sees its own Gemini account without the administrator-only actions', () => {
+  const owned = {
+    id: 'gemini-mine',
+    name: '我的 Gemini',
+    proxy_id: 'px-mine',
+    proxy_ready: true,
+    auth_state: 'authorized',
+    auth_method: 'oauth',
+    runtime_ready: true,
+    billing_ready: false,
+    kernel_version: '0.5.5',
+    models: ['gemini-3-pro'],
+    models_discovered: true,
+    owner_user_id: 'u-mgr',
+    created_at: null,
+    updated_at: null,
+    account: null,
+  } as GeminiEnvironment
+  const html = renderToStaticMarkup(
+    <QueryClientProvider
+      client={managerClient(
+        { payload_state: 'installed', release_activated: true },
+        [owned]
+      )}
+    >
+      <GeminiEnvironments environmentId='gemini-mine' />
+    </QueryClientProvider>
+  )
+  // What the role may do on an account it owns.
+  for (const label of [
+    '重新授权',
+    '刷新数据',
+    '停用',
+    '删除',
+    '我的代理',
+    '设备指纹与 Clearcut 遥测',
+  ]) {
+    expect(html, label).toContain(label)
+  }
+  // What it may not: the fingerprint, the agy usage probe, CRAG, and the
+  // interactive terminal -- which also means no "failed to start" complaint.
+  for (const label of [
+    '重置硬件指纹',
+    '探测额度',
+    '绑定 CRAG 席位',
+    '释放 CRAG 席位',
+    '购买 CRAGGemini 订阅',
+    '暂时无法启动 Gemini',
+  ]) {
+    expect(html, label).not.toContain(label)
+  }
+})
+
+test('an administrator binds platform proxies only, as before', () => {
+  const client = managerClient(DIRECT_HOST)
+  client.setQueryData(['panel', 'me'], {
+    role: 'admin',
+    user: 'boss',
+    user_id: 'u-boss',
+  })
+  client.setQueryData(['panel', 'gemini-egress-options'], {
+    proxies: [
+      {
+        id: 'px-platform',
+        label: '平台代理',
+        enabled: true,
+        status: 'ok',
+        kind: 'socks5',
+        address_family: 4,
+      },
+      {
+        id: 'px-boss-owned',
+        label: '管理员私有的代理',
+        enabled: true,
+        status: 'ok',
+        kind: 'socks5',
+        address_family: 4,
+        owner_user_id: 'u-boss',
+      },
+    ],
+  })
+  const html = renderToStaticMarkup(
+    <QueryClientProvider client={client}>
+      <GeminiEnvironments />
+    </QueryClientProvider>
+  )
+  expect(html).toContain('平台代理')
+  expect(html).not.toContain('管理员私有的代理')
 })

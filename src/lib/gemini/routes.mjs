@@ -159,6 +159,21 @@ const ACCOUNT_ELIGIBILITIES = new Set([
   'ineligible',
 ])
 const PAYLOAD_STATES = new Set(['installed', 'install_on_create', 'awaiting_redemption', 'not_configured', 'invalid'])
+// What an owner-scoped caller may change on an account it owns. Everything else
+// that route accepts -- who owns it, which supplier it came from -- is
+// administrator territory.
+const OWNER_PATCHABLE_KEYS = new Set([
+  'name',
+  'schedule_level',
+  'schedulable',
+  'telemetry_enabled',
+  'subscription_expires_at',
+  'max_concurrency',
+  'proxy_id',
+  'egress_ip',
+  'request_ip_address',
+  'geo',
+])
 const RUN_STATES = new Set(['running', 'completed', 'failed'])
 const RUN_ERRORS = {
   gemini_oauth_required: [
@@ -1494,11 +1509,28 @@ function formatOAuthAccountForHost(normalizedImport) {
   }
 }
 
+// A lookup that just failed through a proxy would fail again, and it fails
+// slowly: an exit that does not answer sits on the full geo timeout twice
+// (IPv4, then IPv6). Not retrying inside this window keeps one bad proxy from
+// stalling every create that binds it.
+const GEO_FAILURE_BACKOFF_MS = 60_000
+
+function geoFailedRecently(geo, nowMs = Date.now()) {
+  if (!geo?.error) return false
+  const checkedAt = Date.parse(geo.checked_at || '')
+  return checkedAt > 0 && nowMs - checkedAt < GEO_FAILURE_BACKOFF_MS
+}
+
 async function resolveProxyGeoAndIp(pool, proxyId, { ownerUserId = null, explicitIp = null, autoDetect = true } = {}) {
   const proxy = proxyRecordFor(pool, proxyId, ownerUserId)
   const rawAuthProxy = pool?.getProxyByIdWithAuth?.(proxyId) || null
   let geo = (proxy && typeof proxy.geo === 'object' ? proxy.geo : null) || proxyGeoOf(proxy) || proxyGeoOf(rawAuthProxy)
-  if (autoDetect && (!geo || !geo.ip || geo.error) && typeof pool?.detectGeo === 'function') {
+  if (
+    autoDetect &&
+    (!geo || !geo.ip || geo.error) &&
+    !geoFailedRecently(geo) &&
+    typeof pool?.detectGeo === 'function'
+  ) {
     try {
       const detected = await pool.detectGeo(proxyId)
       if (detected?.geo && typeof detected.geo === 'object') {
@@ -2622,8 +2654,42 @@ export function createGeminiPanelHandler({
     if (isMockHost && !explicitIdentityStorage) return false
     return fs.existsSync(computerBin())
   }
+  // `not_configured` is the host that has no kernel at all and serves Gemini
+  // straight from Code Assist. Asked only where the native identity can be
+  // built: without the tool there is nothing the answer would change.
+  async function hostIsKernelless(payloadState) {
+    if (!canBuildNativeIdentity()) return false
+    if (!PAYLOAD_STATES.has(payloadState)) {
+      try {
+        payloadState = (await callHost('list', {}))?.payload_state
+      } catch {
+        // An unreachable host fails the call that follows with its own error.
+        return false
+      }
+    }
+    return payloadState === 'not_configured'
+  }
+  // The native computer identity is the device agy presents, and nothing but
+  // agy reads it. Building it means looking up the exit's location through the
+  // bound proxy, and for a proxy that does not answer that lookup sits on its
+  // full timeout inside the operator's request -- so it is not built where agy
+  // cannot run. `payloadState` is passed when the route already holds a host
+  // view that carries it.
+  async function hostNeedsComputerIdentity(payloadState) {
+    return canBuildNativeIdentity() && !(await hostIsKernelless(payloadState))
+  }
   const computerDirFor = (envId) => path.join(resolvedComputersDir, envId)
   const envOwnerOf = (envId) => geminiOwnersRepo?.getOwner?.(envId) ?? null
+  // 普通管理员（owner-scoped 角色）只看、只动自己名下的环境，也拿不到平台级的
+  // 账务信息。管理员与运维走平台范围，和以前一样。
+  const callerScope = (req) => {
+    const scope = ownerScopeFromRequest(req)
+    return scope?.type === 'user' ? scope : null
+  }
+  // The last good inventory is replayed when the host is briefly unreachable.
+  // It is kept per owner, so one manager is never handed another's accounts.
+  const rememberedInventoryKey = (req, scope) =>
+    scope ? `user:${scope.userId}|${inventoryKeyOf(req)}` : inventoryKeyOf(req)
   const resolvePoolScheduler = () => (typeof poolScheduler === 'function' ? poolScheduler() : poolScheduler)
   const liveInflightOf = (envId) => {
     if (geminiScheduler?.inflightOf) return geminiScheduler.inflightOf(envId)
@@ -2852,6 +2918,7 @@ export function createGeminiPanelHandler({
     const ok = (data) => json(res, 200, { ok: true, data })
     const fail = (status, code, message = code, extra = null) =>
       json(res, status, { ok: false, error: { code, message, ...(extra || {}) } })
+    const scope = callerScope(req)
     res.setHeader('Cache-Control', 'no-store')
     if (pathname === `${PANEL_PATH}/maintenance` || pathname.startsWith(`${PANEL_PATH}/maintenance/`)) {
       return maintenance(req, res, pathname)
@@ -3103,7 +3170,8 @@ export function createGeminiPanelHandler({
         }
         const subscription = cragSubscription ? await cragSubscription.status().catch(() => null) : null
         const reqUrl = new URL(req.url || PANEL_PATH, 'http://127.0.0.1')
-        const filterOwnerRaw = reqUrl.searchParams.get('owner_user_id')
+        // An owner-scoped caller sees its own accounts, whatever filter it asks for.
+        const filterOwnerRaw = scope ? scope.userId : reqUrl.searchParams.get('owner_user_id')
         const filterOwner = filterOwnerRaw != null && filterOwnerRaw !== '' ? normalizeOwnerId(filterOwnerRaw) : null
         const filterSupplierRaw = reqUrl.searchParams.get('supplier_id')
         const filterSupplier =
@@ -3135,7 +3203,8 @@ export function createGeminiPanelHandler({
           payload_issue: PAYLOAD_ISSUES.has(view.payload_issue) ? view.payload_issue : null,
           release_activated: typeof view.release_activated === 'boolean' ? view.release_activated : null,
           oauth_runtime_issue: OAUTH_ISSUES.has(view.oauth_runtime_issue) ? view.oauth_runtime_issue : null,
-          ...(subscription ? { crag_subscription: subscription } : {}),
+          // 订阅与席位是平台级的账务信息，不属于任何一个账号的属主。
+          ...(subscription && !scope ? { crag_subscription: subscription } : {}),
           environments: visibleEnvs.map((value) =>
             toEnvView(value, {
               withProxyReady: true,
@@ -3143,10 +3212,11 @@ export function createGeminiPanelHandler({
             }),
           ),
         }
-        lastGoodInventory.set(inventoryKeyOf(req), { at: now(), inventory })
+        lastGoodInventory.set(rememberedInventoryKey(req, scope), { at: now(), inventory })
         return ok(inventory)
       }
-      // All Gemini panel routes pass through the existing admin-only panel ACL.
+      // Every route here passes the panel ACL first (admin-only except for the
+      // manager's own-environment allowlist); owner checks live below.
       if (req.method === 'POST' && pathname === `${PANEL_PATH}/payload/redeem`) {
         const body = await readBody(req, 1024)
         const code = typeof body?.redemption_code === 'string' ? body.redemption_code.trim() : ''
@@ -3165,8 +3235,24 @@ export function createGeminiPanelHandler({
         const body = await readBody(req, 64 * 1024)
         const name = typeof body?.name === 'string' ? body.name.trim() : ''
         const method = body?.auth_method ?? 'oauth'
-        const ownerUserId = normalizeOwnerId(body?.owner_user_id)
         const afoCfg = afoConfig()
+        // Ownership and supplier assignment are administrator fields. An
+        // owner-scoped caller creates for itself and cannot say otherwise.
+        if (scope) {
+          // A supplier payload that does not even parse is still an attempt to set one.
+          let supplierPresent = true
+          try {
+            supplierPresent = parseSupplierTagInput(body).present
+          } catch {}
+          if (
+            Object.hasOwn(body || {}, 'owner_user_id') ||
+            Object.hasOwn(body || {}, 'user_id') ||
+            supplierPresent
+          ) {
+            return fail(403, 'forbidden', '当前权限无法执行此操作')
+          }
+        }
+        const ownerUserId = scope ? scope.userId : normalizeOwnerId(body?.owner_user_id)
         let proxyId = typeof body?.proxy_id === 'string' ? body.proxy_id.trim() : ''
         if (!proxyId && (body?.auto_allocate_proxy === true || afoCfg.allow_platform_proxy_fallback)) {
           proxyId =
@@ -3217,14 +3303,14 @@ export function createGeminiPanelHandler({
         const explicitIp = normalizeExplicitIp(body?.egress_ip ?? body?.request_ip_address)
         const explicitGeo = normalizeExplicitGeo(body?.geo)
         const effectiveTelemetry = resolveEffectiveTelemetryEnabled(telemetryOverride, slotPrefs.getConfig())
-        const { proxyGeo, egressIp } = await resolveProxyGeoAndIp(pool, proxyId, {
-          ownerUserId,
-          explicitIp,
-          autoDetect: true,
-        })
         let identityPayload = null
         let preGeneratedId = null
-        if (canBuildNativeIdentity()) {
+        if (await hostNeedsComputerIdentity()) {
+          const { proxyGeo, egressIp } = await resolveProxyGeoAndIp(pool, proxyId, {
+            ownerUserId,
+            explicitIp,
+            autoDetect: true,
+          })
           preGeneratedId = `gemini-${crypto.randomBytes(12).toString('hex')}`
           identityPayload = createIdentityFn({
             projectRoot: resolvedProjectRoot,
@@ -3318,6 +3404,24 @@ export function createGeminiPanelHandler({
         )
       if (!match || !validId(match[1])) return fail(404, 'not_found')
       const [, id, action, runId] = match
+      // Someone else's account does not exist as far as an owner-scoped caller
+      // is concerned -- "not yours" and "not there" are not told apart.
+      if (scope && envOwnerOf(id) !== scope.userId) {
+        return fail(404, 'gemini_environment_not_found', 'Gemini 环境不存在')
+      }
+      // The ACL already withholds these; repeated here so that widening the
+      // route allowlist cannot hand them out by accident.
+      if (
+        scope &&
+        (action === 'owner' ||
+          action === 'supplier' ||
+          action === 'terminal-ticket' ||
+          action === 'usage' ||
+          action === 'fingerprint/reset' ||
+          String(action || '').startsWith('crag-license'))
+      ) {
+        return fail(403, 'forbidden', '当前权限无法执行此操作')
+      }
       if (!action && runId === undefined && req.method === 'GET') {
         const hostEnv = await callHost('get', { id })
         syncGeminiSlotAndLifecycle(hostEnv, { loaded: false })
@@ -3344,6 +3448,11 @@ export function createGeminiPanelHandler({
         const body = await readBody(req, 16 * 1024)
         if (!body || typeof body !== 'object' || Array.isArray(body)) {
           return fail(400, 'invalid_request', '无效的配置请求')
+        }
+        // An owner-scoped caller may describe its own account only: who owns
+        // it and which supplier it came from are administrator fields.
+        if (scope && Object.keys(body).some((key) => !OWNER_PATCHABLE_KEYS.has(key))) {
+          return fail(403, 'forbidden', '当前权限无法执行此操作')
         }
         const prefPatch = {}
         if (Object.hasOwn(body, 'name')) {
@@ -3439,7 +3548,9 @@ export function createGeminiPanelHandler({
             const { proxyGeo, egressIp } = await resolveProxyGeoAndIp(pool, nextProxyId, {
               ownerUserId: nextOwner,
               explicitIp: normalizeExplicitIp(body?.egress_ip ?? body?.request_ip_address),
-              autoDetect: true,
+              // A kernel-less host reads this identity nowhere, so its exit
+              // location comes from cache instead of a live lookup.
+              autoDetect: !(await hostIsKernelless(currentEnv.payload_state)),
             })
             const envComputerDir = computerDirFor(id)
             syncedNetwork = syncIdentityNetworkFn({
@@ -3665,14 +3776,14 @@ export function createGeminiPanelHandler({
           importTelemetryOverride = parsedTelemetry.value
         }
         const effectiveTelemetry = resolveEffectiveTelemetryEnabled(importTelemetryOverride, slotPrefs.getConfig())
-        const { proxyGeo, egressIp } = await resolveProxyGeoAndIp(pool, targetProxyId, {
-          ownerUserId: prevOwner,
-          explicitIp: normalizeExplicitIp(body?.egress_ip ?? body?.request_ip_address),
-          autoDetect: true,
-        })
         let identityPayload = null
         let preGeneratedId = null
-        if (canBuildNativeIdentity()) {
+        if (await hostNeedsComputerIdentity()) {
+          const { proxyGeo, egressIp } = await resolveProxyGeoAndIp(pool, targetProxyId, {
+            ownerUserId: prevOwner,
+            explicitIp: normalizeExplicitIp(body?.egress_ip ?? body?.request_ip_address),
+            autoDetect: true,
+          })
           preGeneratedId = `gemini-${crypto.randomBytes(12).toString('hex')}`
           identityPayload = createIdentityFn({
             projectRoot: resolvedProjectRoot,
@@ -4176,7 +4287,9 @@ export function createGeminiPanelHandler({
           const { proxyGeo, egressIp } = await resolveProxyGeoAndIp(pool, proxyId, {
             ownerUserId: envOwner,
             explicitIp: normalizeExplicitIp(body?.egress_ip ?? body?.request_ip_address),
-            autoDetect: true,
+            // A kernel-less host reads this identity nowhere, so its exit
+            // location comes from cache instead of a live lookup.
+            autoDetect: !(await hostIsKernelless(rawEnv.payload_state)),
           })
           const envComputerDir = computerDirFor(id)
           syncedNetwork = syncIdentityNetworkFn({
@@ -4484,7 +4597,7 @@ export function createGeminiPanelHandler({
     } catch (error) {
       if (req.method === 'GET' && pathname === PANEL_PATH) {
         const code = Object.hasOwn(HOST_ERRORS, error?.code) ? error.code : FAILURE
-        const remembered = lastGoodInventory.get(inventoryKeyOf(req))
+        const remembered = lastGoodInventory.get(rememberedInventoryKey(req, scope))
         if (remembered && TRANSIENT_HOST_ERRORS.has(code) && now() - remembered.at < STALE_INVENTORY_TTL_MS) {
           return ok({
             ...remembered.inventory,

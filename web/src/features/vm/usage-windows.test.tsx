@@ -172,6 +172,8 @@ describe('Codex quota readings after a quota error', () => {
 describe('GeminiQuotaActions', () => {
   it('renders agy /usage probe button enabled for authorized OAuth and disabled for api_key', () => {
     const client = new QueryClient()
+    // The agy usage probe is an administrator route; refresh and model pull are not.
+    client.setQueryData(['panel', 'me'], { role: 'admin' })
     const renderActions = (
       auth_method: 'oauth' | 'api_key',
       auth_state: 'authorized' | 'pending' = 'authorized'
@@ -217,6 +219,13 @@ describe('GeminiQuotaActions', () => {
       expect(apiKeyHtml).toContain(
         '仅已授权且代理就绪的 OAuth 账号支持 agy /usage 探测'
       )
+
+      // A manager keeps the two actions its role may perform.
+      client.setQueryData(['panel', 'me'], { role: 'manager' })
+      const managerHtml = renderActions('oauth', 'authorized')
+      expect(managerHtml).not.toContain('探测额度')
+      expect(managerHtml).toContain('刷新数据')
+      expect(managerHtml).toContain('拉取模型')
     } finally {
       client.clear()
     }
