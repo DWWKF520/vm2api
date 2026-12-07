@@ -33,6 +33,10 @@ FROM --platform=$BUILDPLATFORM node:22-bookworm-slim AS payload
 WORKDIR /src
 COPY deploy/payload.json deploy/payload.json
 COPY scripts/fetch-payload.mjs scripts/fetch-payload.mjs
+# VM2API_PAYLOAD_BASE_URL lets an offline/pre-staged mirror stand in for the
+# GitHub release downloads; it is only a build-time knob and defaults to GitHub.
+ARG VM2API_PAYLOAD_BASE_URL=""
+ENV VM2API_PAYLOAD_BASE_URL=${VM2API_PAYLOAD_BASE_URL}
 RUN node scripts/fetch-payload.mjs --dest /payload --skip-os
 
 FROM node:22-bookworm-slim

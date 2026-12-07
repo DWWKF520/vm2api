@@ -6,3 +6,9 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      # 构建阶段要下载签名载荷；host 网络让构建能走宿主网络与本地镜像站。
+      network: host
+      args:
+        # 离线/受限网络时用预先校验过的载荷镜像站替代 GitHub Release 下载；
+        # 留空则按 deploy/payload.json 里的仓库地址直连下载。
+        VM2API_PAYLOAD_BASE_URL: ${VM2API_PAYLOAD_BASE_URL:-}

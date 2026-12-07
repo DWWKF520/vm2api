@@ -7747,10 +7747,11 @@ export function createGeminiPublicHandler({
           const targetModelName = meta?.upstreamModel || parsed.model
           const escapeSlashes = meta?.escapeSlashes !== false
           const omitSystemPromptMode = Boolean(meta?.omitSystemPromptMode)
+          const passthroughGenConfig = Boolean(meta?.passthroughGenConfig)
           const effectiveEffort = meta?.resolvedEffort || defaultGeminiEffort || ''
           const resetFeatures = Boolean(meta?.resetFeatures)
           const resetNonce = resetFeatures && typeof meta?.resetNonce === 'string' ? meta.resetNonce : ''
-          const cacheKey = `${target}\0${targetModelName}\0${escapeSlashes ? 1 : 0}\0${omitSystemPromptMode ? 1 : 0}\0${effectiveEffort}\0${resetFeatures ? 1 : 0}\0${resetNonce}`
+          const cacheKey = `${target}\0${targetModelName}\0${escapeSlashes ? 1 : 0}\0${omitSystemPromptMode ? 1 : 0}\0${passthroughGenConfig ? 1 : 0}\0${effectiveEffort}\0${resetFeatures ? 1 : 0}\0${resetNonce}`
           let built = builtTargetBodies.get(cacheKey)
           if (!built) {
             const irForTarget = {
@@ -7762,15 +7763,13 @@ export function createGeminiPublicHandler({
             const reqBody = buildGeminiRequest(irForTarget, {
               target,
               defaultEffort: meta?.resolvedEffort || defaultGeminiEffort,
-              includeThinkingConfig:
-                target === 'antigravity' &&
-                Boolean(
-                  requestedEffort ||
-                    parsed?.thinking ||
-                    parsed?.hideThinking ||
-                    (!thinkingDisabled && effectiveEffort && effectiveEffort !== 'off'),
-                ),
+              // Passing the model's own default tier here would make every agy turn
+              // carry generationConfig.thinkingConfig, which then replaces the caller's
+              // sampling limits on the minimal wire shape. Only an expressed intent
+              // (`reasoning_effort`, a `thinking` block, `-high` model suffix) may add it.
+              includeThinkingConfig: target === 'antigravity' && Boolean(requestedEffort || parsed?.thinking || parsed?.hideThinking),
               escapeSlashes,
+              passthroughGenConfig,
             })
             const normalized = normalizeGeminiOutboundPrompt(reqBody, {
               target,

@@ -77,6 +77,39 @@ function stripCodeAssistRejected(body) {
 }
 
 /**
+ * Find the first history `functionCall` that lost its `thoughtSignature`.
+ *
+ * Code Assist requires every `functionCall` part replayed from history to carry
+ * the signature the model returned with it. A caller that rebuilds its own
+ * history (or hand-writes one) usually keeps the call and drops the signature,
+ * and upstream then answers HTTP 400 `Function call is missing a
+ * thought_signature in functionCall parts`, which reads as a thinking
+ * misconfiguration instead of a tool-history bug. Detecting it here names the
+ * offending function and its position.
+ *
+ * Returns `{ name, position }` for the first offender, or `null` when every
+ * replayed call is signed. A body with no replayed `functionCall` parts is fine.
+ */
+export function findUnsignedFunctionCall(body) {
+  const contents = Array.isArray(body?.contents) ? body.contents : null
+  if (!contents) return null
+  let position = 0
+  for (const turn of contents) {
+    const parts = Array.isArray(turn?.parts) ? turn.parts : null
+    if (!parts) continue
+    for (const part of parts) {
+      if (!part || typeof part !== 'object' || !part.functionCall) continue
+      position += 1
+      const sig = part.thoughtSignature
+      if (typeof sig === 'string' && sig.length > 0) continue
+      const name = typeof part.functionCall.name === 'string' ? part.functionCall.name : ''
+      return { name, position }
+    }
+  }
+  return null
+}
+
+/**
  * Wrap a plain Gemini body in the five-field Code Assist envelope.
  *
  * A caller that already sent an envelope passes through untouched, so the same

@@ -749,11 +749,20 @@ test('dead-slot-reaper: A2 terminal death whitelist and strict non-terminal excl
   })
 
   // Included terminal death reasons per provider
-  for (const reason of ['oauth_revoked', 'oauth_invalid_grant', 'organization_disabled', 'oauth_no_refresh']) {
+  for (const reason of [
+    'oauth_revoked',
+    'oauth_invalid_grant',
+    'organization_disabled',
+    'oauth_no_refresh',
+    'account_verification',
+  ]) {
     assert.equal(isTerminalAccountDeathReason('anthropic', reason), true, `anthropic:${reason}`)
   }
   assert.equal(normalizeDeathReason('anthropic', 'invalid_grant'), 'oauth_invalid_grant')
   assert.equal(isTerminalAccountDeathReason('anthropic', 'invalid_grant'), true)
+  // 403 "can't receive replies … Verification Portal" is terminal and counted as
+  // a ban (the account is restricted), not as revoked credentials.
+  assert.equal(deathLifecycleStatusOf('anthropic', 'account_verification'), 'banned')
 
   for (const reason of ['oauth_revoked', 'organization_disabled']) {
     assert.equal(isTerminalAccountDeathReason('openai', reason), true, `openai:${reason}`)
@@ -781,7 +790,6 @@ test('dead-slot-reaper: A2 terminal death whitelist and strict non-terminal excl
 
   // Strictly excluded non-terminal / transient / recoverable faults across all providers
   const excluded = [
-    'account_verification',
     'account_verification_required',
     'verification_required',
     'VALIDATION_REQUIRED',
@@ -891,10 +899,15 @@ test('dead-slot-reaper: real-clock Anthropic & Codex auto-stop, non-extending pe
   const sIgnored = reaper.scheduleVmAutoStop({
     slotId: 'vm-a-dead',
     provider: 'anthropic',
-    reason: 'account_verification',
+    reason: 'rate_limited',
   })
   assert.equal(sIgnored.skipped, true)
   assert.equal(sIgnored.reason, 'non_terminal_reason')
+
+  // Anthropic 403 verification-required is terminal: the seat answers 403 to
+  // every model and the container would otherwise hold memory forever.
+  assert.equal(isTerminalAccountDeathReason('anthropic', 'account_verification'), true)
+  assert.equal(deathLifecycleStatusOf('anthropic', 'account_verification'), 'banned')
 
   const s2 = reaper.scheduleVmAutoStop({ slotId: 'vm-c-dead', provider: 'openai', reason: 'organization_disabled' })
   assert.equal(s2.ok, true)

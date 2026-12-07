@@ -11,6 +11,7 @@ import { RefusalDeviceBlocksRepo } from '../../src/lib/db/repos/refusal-device-b
 import { RefusalGuardsRepo } from '../../src/lib/db/repos/refusal-guards-repo.mjs'
 import { RefusalSessionBlocksRepo } from '../../src/lib/db/repos/refusal-session-blocks-repo.mjs'
 import { sanitizeErrorDetailsForLog } from '../../src/lib/core/errors.mjs'
+import { findUnsignedFunctionCall } from '../../src/lib/gemini/code-assist.mjs'
 import {
   DEFAULT_COMMERCIAL_400_PRESET,
   GEMINI_UPSTREAM_UNSUPPORTED_MESSAGE,
@@ -894,7 +895,7 @@ test('classifyUpstream400 separates non-session exclusions from session-blocking
     ['tool_pair_broken', mk('Please ensure that function response turn comes immediately after a function call turn.')],
     ['thinking_history_broken', mk('Invalid signature in thinking block')],
     ['thinking_history_broken', mk('thinking.budget_tokens must be at least 1024', { code: 'thinking_incompatible' })],
-    ['thinking_history_broken', mk('Function call is missing a thought_signature in functionCall parts')],
+    ['tool_signature_missing', mk('Function call is missing a thought_signature in functionCall parts')],
     ['search_or_cache_invalid', mk('A maximum of 4 blocks with cache_control may be provided.')],
     ['search_or_cache_invalid', mk('Invalid encrypted_content in search_result block')],
     ['media_invalid', mk('image dimensions exceed max allowed size for many-image requests: 2000 pixels')],
@@ -2351,4 +2352,70 @@ test('Gemini upstream unsupported errors ban session for 10m with HTTP 400 "ä¸Šæ
     assert.equal(anthropicModel400?.category, 'model_unavailable')
     assert.equal(anthropicModel400?.blockSession, false)
   })
+})
+
+test('unsigned replayed functionCall is reported as a tool-history bug, not a thinking misconfiguration', () => {
+  // Verbatim upstream wording for a history `functionCall` that lost its signature.
+  const upstream = {
+    error: {
+      code: 400,
+      message:
+        'Function call is missing a thought_signature in functionCall parts. This is required for tools to work ' +
+        'correctly, and missing thought_signature may lead to degraded model performance. Additional data, function ' +
+        'call `default_api:get_weather` , position 2. Please refer to ' +
+        'https://aistudio.google.com/docs/thought-signatures for more details.',
+      status: 'INVALID_ARGUMENT',
+    },
+  }
+  const verdict = classifyGeminiUpstreamUnsupported({ status: 400, upstreamStatus: 400, body: upstream })
+  assert.equal(verdict?.category, 'tool_signature_missing')
+  assert.match(verdict.label, /thoughtSignature/)
+  assert.equal(verdict.blockSession, true)
+
+  // A genuine thinking-signature complaint keeps the thinking category.
+  const thinking = classifyGeminiUpstreamUnsupported({
+    status: 400,
+    upstreamStatus: 400,
+    body: { error: { message: 'Invalid signature in thinking block: the block was modified.' } },
+  })
+  assert.equal(thinking?.category, 'thinking_history_broken')
+
+  // findUnsignedFunctionCall names the offending call and its 1-based position.
+  assert.equal(findUnsignedFunctionCall({ contents: [] }), null)
+  assert.equal(
+    findUnsignedFunctionCall({
+      contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
+    }),
+    null,
+  )
+  assert.equal(
+    findUnsignedFunctionCall({
+      contents: [
+        { role: 'user', parts: [{ text: 'weather?' }] },
+        { role: 'model', parts: [{ functionCall: { name: 'get_weather', args: { city: 'Beijing' } } }] },
+      ],
+    })?.name,
+    'get_weather',
+  )
+  // A signed replay passes.
+  assert.equal(
+    findUnsignedFunctionCall({
+      contents: [
+        { role: 'user', parts: [{ text: 'weather?' }] },
+        {
+          role: 'model',
+          parts: [{ functionCall: { name: 'get_weather', args: {} }, thoughtSignature: 'sig_abc' }],
+        },
+      ],
+    }),
+    null,
+  )
+  // Position counts functionCall parts, not turns.
+  const pos = findUnsignedFunctionCall({
+    contents: [
+      { role: 'model', parts: [{ functionCall: { name: 'a' }, thoughtSignature: 's' }, { functionCall: { name: 'b' } }] },
+    ],
+  })
+  assert.equal(pos?.name, 'b')
+  assert.equal(pos?.position, 2)
 })

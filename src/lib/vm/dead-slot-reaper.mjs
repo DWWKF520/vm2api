@@ -75,13 +75,27 @@ const HARD_DOWN_VM_STATUSES = new Set(['stopped', 'dead', 'error', 'disabled'])
 /**
  * Confirmed official terminal death reasons per provider (A2 contract).
  * Strictly excludes transient/recoverable faults:
- *   account_verification, VALIDATION_REQUIRED, location_unsupported,
- *   429 / quota_exhausted*, 502 / bridge_disconnected, transient refresh errors,
- *   bare/single 401, generic unconfirmed ineligible.
+ *   location_unsupported, 429 / quota_exhausted*, 502 / bridge_disconnected,
+ *   transient refresh errors, bare/single 401, generic unconfirmed ineligible.
+ *
+ * `account_verification` (Anthropic 403 "Your account can't receive replies
+ * from Claude right now … Verification Portal") used to sit in the excluded set
+ * as "recoverable". In practice the seat answers 403 to every model and the
+ * portal rarely clears it, so the slot stops being usable while its container
+ * keeps holding memory forever: `pauseSchedule` only routes around it, it never
+ * stops anything. It is terminal now, so the reaper arms the auto-stop
+ * countdown and frees the container. The grace period is what protects a
+ * genuinely transient verification window.
  */
 export const TERMINAL_DEATH_REASONS = Object.freeze({
   anthropic: Object.freeze(
-    new Set(['oauth_revoked', 'oauth_invalid_grant', 'organization_disabled', 'oauth_no_refresh']),
+    new Set([
+      'oauth_revoked',
+      'oauth_invalid_grant',
+      'organization_disabled',
+      'oauth_no_refresh',
+      'account_verification',
+    ]),
   ),
   openai: Object.freeze(new Set(['oauth_revoked', 'organization_disabled'])),
   gemini: Object.freeze(new Set(['reauth_required', 'account_suspended', 'account_tos_disabled', 'permanent_ban'])),
@@ -98,10 +112,13 @@ const BANNED_REASONS = new Set([
   'tos_violation',
   'account_deactivated',
   'workspace_deactivated',
+  // Anthropic answers a banned/limited seat with 403 verification-required.
+  // It is a restriction of the account, not a revoked grant.
+  'account_verification',
 ])
 
 const EXCLUDED_NON_TERMINAL_REASONS = new Set([
-  'account_verification',
+  // account_verification is deliberately NOT here: see TERMINAL_DEATH_REASONS.
   'account_verification_required',
   'verification_required',
   'validation_required',

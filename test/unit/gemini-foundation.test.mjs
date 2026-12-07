@@ -1473,8 +1473,8 @@ test('CRAGGemini end-to-end 4-protocol parity, early-stop cancel, and tool-conti
     assert.equal('responseMimeType' in (lastSent.generationConfig || {}), false, `[${proto}] responseMimeType stripped`)
     assert.deepEqual(
       Object.keys(lastSent.generationConfig || {}),
-      ['thinkingConfig'],
-      `[${proto}] only default thinkingConfig retained on generationConfig`,
+      [],
+      `[${proto}] no sample-less generationConfig is synthesized`,
     )
     assert.equal('safetySettings' in lastSent, false, `[${proto}] safetySettings stripped`)
   }
@@ -6387,6 +6387,39 @@ test('Gemini generation controls remain accepted and stripped on raw and Gemini 
       assert.deepEqual(body, original)
     }
   }
+})
+
+// A kernel-less host answers OAuth turns straight from Code Assist, which is the
+// plain Gemini API: there the caller's own token/sampling limits are honoured, so
+// they must reach the wire instead of being stripped as "ignored by CRAGGemini SHM".
+test('passthroughGenConfig keeps the caller token and sampling limits on the agy wire shape', () => {
+  const body = {
+    contents: [{ role: 'user', parts: [{ text: 'x' }] }],
+    generationConfig: {
+      maxOutputTokens: 32,
+      temperature: 0.3,
+      topP: 0.9,
+      topK: 20,
+      stopSequences: ['END'],
+    },
+  }
+  const ir = parseInboundToGemini('gemini', body, { routeModel: generationModel })
+  // Default (host with a kernel): unchanged behaviour, everything stripped.
+  assert.equal(buildGeminiRequest(ir, { target: 'antigravity' }).generationConfig, undefined)
+  // Code Assist host: the same limits survive.
+  const kept = buildGeminiRequest(ir, { target: 'antigravity', passthroughGenConfig: true }).generationConfig
+  assert.deepEqual(kept, {
+    maxOutputTokens: 32,
+    temperature: 0.3,
+    topP: 0.9,
+    topK: 20,
+    stopSequences: ['END'],
+  })
+  // The `gemini` target already kept them and is unaffected by the flag.
+  assert.equal(
+    buildGeminiRequest(ir, { target: 'gemini', passthroughGenConfig: false }).generationConfig.maxOutputTokens,
+    32,
+  )
 })
 
 test('stripping sampling controls preserves image, thinking, and local response constraints', () => {

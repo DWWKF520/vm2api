@@ -57,6 +57,11 @@ export const UPSTREAM_400_CATEGORIES = Object.freeze({
   third_party_client: Object.freeze({ label: '第三方客户端计费拒绝', blockSession: true, group: 'session_block' }),
   context_too_long: Object.freeze({ label: '上下文或 Token 超限', blockSession: true, group: 'session_block' }),
   tool_pair_broken: Object.freeze({ label: '工具调用历史配对损坏', blockSession: true, group: 'session_block' }),
+  tool_signature_missing: Object.freeze({
+    label: '工具调用历史缺少 thoughtSignature（回传上一轮 parts 时须原样带上）',
+    blockSession: true,
+    group: 'session_block',
+  }),
   thinking_history_broken: Object.freeze({
     label: 'Thinking/推理签名或配置损坏',
     blockSession: true,
@@ -746,6 +751,13 @@ const UPSTREAM_400_CONTEXT_TOO_LONG_RE =
 const UPSTREAM_400_TOOL_PAIR_RE =
   /tool_use_id|tool_use[^.\n]{0,120}tool_result|tool_result[^.\n]{0,120}(?:required|missing|expected|without)|no tool (?:output|call) found for function call|function[_\s-]?(?:call|response) turn (?:must come|comes) immediately|number of function response parts|tool_call_id/i
 const UPSTREAM_400_THINKING_CODES = new Set(['thinking_incompatible'])
+// A `functionCall` whose accompanying `thoughtSignature` was dropped while the
+// caller rebuilt its history. Upstream words it as a signature problem, but the
+// fix is on the tool-history side, so it must not be reported as a thinking
+// misconfiguration. Checked before the thinking rule below, which also matches
+// `thought_signature` in other contexts.
+const UPSTREAM_400_TOOL_SIGNATURE_RE =
+  /function call is missing a thought[_\s-]?signature|missing a thought[_\s-]?signature in functioncall|thought[_\s-]?signature in functioncall parts|functioncall[^.\n]{0,120}thought[_\s-]?signature/i
 const UPSTREAM_400_THINKING_RE =
   /invalid signature in thinking|thinking(?: or redacted_thinking)? blocks?[^.\n]{0,120}cannot be modified|expected [`'"]?thinking|must contain thinking|each thinking block|thinking\.budget_tokens|adaptive thinking|does not support adaptive|thought[_\s-]?signature|between_tools|reasoning[^.\n]{0,80}encrypted_content|encrypted_content[^.\n]{0,80}reasoning/i
 const UPSTREAM_400_SEARCH_OR_CACHE_RE =
@@ -792,6 +804,9 @@ function classifyUpstream400ContentCategory(codes, text) {
   }
   if (UPSTREAM_400_TOOL_PAIR_RE.test(text)) {
     return 'tool_pair_broken'
+  }
+  if (UPSTREAM_400_TOOL_SIGNATURE_RE.test(text)) {
+    return 'tool_signature_missing'
   }
   if (codes.some((code) => UPSTREAM_400_THINKING_CODES.has(code)) || UPSTREAM_400_THINKING_RE.test(text)) {
     return 'thinking_history_broken'

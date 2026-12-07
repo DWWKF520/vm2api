@@ -122,17 +122,17 @@ test('v4 Google production policy migrates only enabled lowest defaults, preserv
     }
     assert.equal(migrated.models['gemini-4-neon'].capabilities.min_effort, 'low')
     assert.equal(migrated.models['gemini-4.9-high-only'].capabilities.min_effort, 'high')
+    // The migrated default tier is recorded on the policy, but a request that
+    // expresses no thinking intent must not have it written onto the wire.
+    assert.equal(migrated.models['gemini-4-neon'].params.default_effort, 'medium')
     const request = parseInboundToGemini('openai-chat', {
       model: 'gemini-4-neon',
       messages: [{ role: 'user', content: 'hello' }],
     })
-    assert.deepEqual(
+    assert.equal(
       buildGeminiRequest(request, { target: 'gemini' }).generationConfig?.thinkingConfig,
-      {
-        thinkingLevel: 'medium',
-        includeThoughts: true,
-      },
-      'production conversion injects the migrated default without an inbound effort',
+      undefined,
+      'production conversion does not inject the migrated default without an inbound effort',
     )
     assert.deepEqual(loadGeminiModelPolicy({ force: true }), migrated)
     // An existing v5 low default must never be migrated again, even when eligible under v4 rules.
@@ -762,7 +762,7 @@ test('syncGeminiIdsIntoPolicy merges tiered slugs into base rows, updates suppor
   }
 })
 
-test('Gemini requests without thinking level inject default medium across all 4 inbound protocols', () => {
+test('Gemini requests without thinking level leave generationConfig untouched across all 4 inbound protocols', () => {
   const settings = makeMemorySettings()
   setGeminiModelPolicyTestHooks({ settings })
   try {
@@ -778,26 +778,24 @@ test('Gemini requests without thinking level inject default medium across all 4 
     ]
     for (const [proto, body, opts] of cases) {
       const ir = parseInboundToGemini(proto, body, opts)
+      // A model's own default tier is not caller intent: no thinkingConfig is invented.
       const out = buildGeminiRequest(ir, { target: 'gemini' })
-      assert.deepEqual(
+      assert.equal(
         out.generationConfig?.thinkingConfig,
-        { thinkingLevel: 'medium', includeThoughts: true },
-        `[${proto}] should inject medium thinkingLevel when omitted`,
+        undefined,
+        `[${proto}] must not synthesize thinkingConfig without an expressed intent`,
       )
       // Antigravity SHM keeps minimal generationConfig contract
       const agOut = buildGeminiRequest(ir, { target: 'antigravity' })
       assert.equal('generationConfig' in agOut, false, `[${proto}] antigravity must keep minimal generationConfig`)
     }
 
-    // Gemini 2.5 uses thinkingBudget (medium = 8192)
+    // Gemini 2.5 gets no invented thinkingBudget either
     const ir25 = parseInboundToGemini('openai-chat', {
       model: 'gemini-2.5-pro',
       messages: [{ role: 'user', content: 'hello' }],
     })
-    assert.deepEqual(buildGeminiRequest(ir25, { target: 'gemini' }).generationConfig?.thinkingConfig, {
-      thinkingBudget: 8192,
-      includeThoughts: true,
-    })
+    assert.equal(buildGeminiRequest(ir25, { target: 'gemini' }).generationConfig?.thinkingConfig, undefined)
 
     // Non-thinking Gemini 2.0 flash does not get thinkingConfig injected
     const ir20 = parseInboundToGemini('openai-chat', {
@@ -817,6 +815,16 @@ test('Gemini requests without thinking level inject default medium across all 4 
       'high',
     )
 
+    // A tiered model name expresses intent too (`gemini-3.1-pro-high`).
+    const impliedHigh = parseInboundToGemini('openai-chat', {
+      model: 'gemini-3.1-pro-high',
+      messages: [{ role: 'user', content: 'hello' }],
+    })
+    assert.equal(
+      buildGeminiRequest(impliedHigh, { target: 'gemini' }).generationConfig?.thinkingConfig?.thinkingLevel,
+      'high',
+    )
+
     const explicitDisabled = parseInboundToGemini('anthropic', {
       model: 'gemini-3.1-pro',
       max_tokens: 64,
@@ -828,7 +836,7 @@ test('Gemini requests without thinking level inject default medium across all 4 
       includeThoughts: false,
     })
 
-    // Operator panel override to off disables default injection
+    // Operator panel override to off still disables injection
     const pol = getGeminiModelPolicy()
     pol.models['gemini-4-neon'].params.default_effort = 'off'
     saveGeminiModelPolicy(pol)

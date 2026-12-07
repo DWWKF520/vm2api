@@ -4382,7 +4382,14 @@ function antigravityBridgeSchema(schema) {
  */
 export function buildGeminiRequest(
   ir,
-  { target = 'gemini', model = ir.model, defaultEffort, includeThinkingConfig = false, escapeSlashes = true } = {},
+  {
+    target = 'gemini',
+    model = ir.model,
+    defaultEffort,
+    includeThinkingConfig = false,
+    escapeSlashes = true,
+    passthroughGenConfig = false,
+  } = {},
 ) {
   const ag = target === 'antigravity'
   const sanitizeAgText = (value) => (escapeSlashes ? sanitizeNativeTuiText(value) : stripIllegalControlChars(value))
@@ -4624,8 +4631,30 @@ export function buildGeminiRequest(
 
     // Minimal CRAGGemini generationConfig: strip all sampling/token/thinking/schema fields
     // ignored by CRAGGemini SHM, retaining ONLY image-generation controls when requested.
+    //
+    // `passthroughGenConfig` keeps them instead. A kernel-less host answers OAuth
+    // turns straight from Code Assist, which is the plain Gemini API: there the
+    // caller's maxOutputTokens / temperature / topP / topK / stopSequences are
+    // honoured, and dropping them made every such limit silently ineffective.
     const rawGen = { ...ir.extraGenConfig, ...ir.generationConfig }
     const agGen = {}
+    if (passthroughGenConfig) {
+      const PASSTHROUGH_GEN_KEYS = [
+        'maxOutputTokens',
+        'temperature',
+        'topP',
+        'topK',
+        'stopSequences',
+        'candidateCount',
+        'seed',
+        'presencePenalty',
+        'frequencyPenalty',
+      ]
+      for (const key of PASSTHROUGH_GEN_KEYS) {
+        if (rawGen[key] === undefined || rawGen[key] === null) continue
+        agGen[key] = rawGen[key]
+      }
+    }
     if (Array.isArray(rawGen.responseModalities)) {
       const mods = rawGen.responseModalities
         .map((m) => String(m || '').toUpperCase())
@@ -4694,9 +4723,17 @@ export function buildGeminiRequest(
   }
 
   const gen = { ...ir.extraGenConfig, ...ir.generationConfig }
-  const effectiveDefaultEffort = defaultEffort !== undefined ? defaultEffort : resolveGeminiDefaultEffort(model)
-  const tc = buildThinkingConfig(ir, model, { defaultEffort: effectiveDefaultEffort, target: 'gemini' })
-  if (tc) gen.thinkingConfig = tc
+  // Only a caller that actually expressed a thinking intent gets a thinkingConfig
+  // synthesized here. `resolveGeminiDefaultEffort` describes the model's *own*
+  // default tier; treating that as intent would add `generationConfig.thinkingConfig`
+  // to every request (and, on the agy wire shape, crowd out the caller's own
+  // sampling limits). A tiered model name is intent: `gemini-4-carbon-high`.
+  const impliedTierEffort = extractImpliedModelEffort(ir.requestedModel || model || ir.model)
+  if (ir.thinking || (impliedTierEffort && impliedTierEffort !== 'none')) {
+    const effectiveDefaultEffort = defaultEffort !== undefined ? defaultEffort : resolveGeminiDefaultEffort(model)
+    const tc = buildThinkingConfig(ir, model, { defaultEffort: effectiveDefaultEffort, target: 'gemini' })
+    if (tc) gen.thinkingConfig = tc
+  }
   if (ir.responseFormat) {
     if (ir.responseFormat.type === 'enum' && Array.isArray(ir.responseFormat.values)) {
       gen.responseMimeType = 'text/x.enum'

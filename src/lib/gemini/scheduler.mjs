@@ -1,5 +1,10 @@
 import { createResponsesOutputCollector } from './responses-output.mjs'
-import { buildCodeAssistRequestId, codeAssistStepOf, openCodeAssistStream } from './code-assist.mjs'
+import {
+  buildCodeAssistRequestId,
+  codeAssistStepOf,
+  findUnsignedFunctionCall,
+  openCodeAssistStream,
+} from './code-assist.mjs'
 import {
   createGeminiInferenceEvidence,
   inferenceEvidenceBinding,
@@ -3815,6 +3820,27 @@ export function createGeminiScheduler({
   let hostListCache = null
   let hostListInFlight = null
   let lastEnvironments = Array.isArray(initialEnvironments) ? [...initialEnvironments] : []
+  // A host with no installed payload has no agy, so direct Code Assist turns are
+  // served from this process over plain HTTPS. Those turns want the caller's own
+  // `generationConfig` (maxOutputTokens / temperature / topP / topK / stop
+  // sequences), which the agy path deliberately strips as "ignored by CRAGGemini
+  // SHM". Read from the cached host view; `null` means "not known yet".
+  function hostPayloadInstalled() {
+    const state = hostListCache?.view?.payload_state
+    return state == null ? null : state === 'installed'
+  }
+  // The dispatch fast path can be reached with a cached account snapshot, which
+  // skips `catalog()` and therefore the `list` that fills `hostListCache`. Ask
+  // the host once in that case: picking the agy wire shape for a Code Assist turn
+  // silently drops the caller's maxOutputTokens & sampling fields.
+  async function resolveHostPayloadInstalled() {
+    const known = hostPayloadInstalled()
+    if (known !== null) return known
+    try {
+      await fetchHostList()
+    } catch {}
+    return hostPayloadInstalled()
+  }
   const repeatRateLimitGuard = createRepeatRateLimitGuard()
 
   // Account-scoped outbound `conversation_id` memory for CRAGGemini tool continuations,
@@ -5630,6 +5656,22 @@ export function createGeminiScheduler({
             signal?.throwIfAborted()
             lastAuthMethod = authMethod
             const target = authMethod === 'api_key' ? 'gemini' : 'antigravity'
+            // The agy wire shape rebuilds generationConfig down to thinking/image
+            // controls ("ignored by CRAGGemini SHM"). A kernel-less host serves
+            // OAuth turns straight from Code Assist, where maxOutputTokens,
+            // temperature, topP, topK and stopSequences *are* honoured, so they
+            // are passed through instead of dropped. `target` stays as-is: the
+            // direct Code Assist branch below is keyed on it. Resolved lazily at
+            // the body-build site so a warm `catalogSnapshot` dispatch does not
+            // pay for an extra `list`.
+            let resolvedPassthroughGenConfig = null
+            const passthroughGenConfigForBody = async () => {
+              if (target !== 'antigravity') return false
+              if (resolvedPassthroughGenConfig === null) {
+                resolvedPassthroughGenConfig = (await resolveHostPayloadInstalled()) === false
+              }
+              return resolvedPassthroughGenConfig
+            }
 
             const effectivePrevConvMem = forceInboundFeatureReset ? null : prevConvMem
             const effectiveContBinding = forceInboundFeatureReset ? null : activeContinuationBinding
@@ -6017,6 +6059,7 @@ export function createGeminiScheduler({
                     resetNonce: featureResetNonce,
                     escapeSlashes: !supportsCleanAcpText,
                     omitSystemPromptMode: supportsAcpAdmission,
+                    passthroughGenConfig: await passthroughGenConfigForBody(),
                   })
                 : fallbackConvId && geminiBody && typeof geminiBody === 'object'
                   ? { ...geminiBody, conversation_id: fallbackConvId }
@@ -6158,6 +6201,22 @@ export function createGeminiScheduler({
                     wrongWire.retryable = false
                     wrongWire.failoverable = false
                     throw wrongWire
+                  }
+                  // A replayed `functionCall` without its `thoughtSignature` is
+                  // rejected upstream as a thinking misconfiguration. Name it here
+                  // so the caller sees the tool-history cause instead.
+                  const unsignedCall = findUnsignedFunctionCall(outboundBody)
+                  if (unsignedCall) {
+                    const fn = unsignedCall.name ? `\`${unsignedCall.name}\`` : 'a function call'
+                    const message =
+                      `Tool history is missing the thoughtSignature for ${fn} (function call #${unsignedCall.position} in contents). ` +
+                      'Gemini requires each functionCall replayed from history to carry the thoughtSignature the model returned with it. ' +
+                      'Replay the previous turn\'s parts unchanged instead of rebuilding the functionCall, or drop that turn from history.'
+                    const unsignedErr = fail(400, 'gemini_tool_signature_missing', message)
+                    unsignedErr.localError = true
+                    unsignedErr.retryable = false
+                    unsignedErr.failoverable = false
+                    throw unsignedErr
                   }
                   const direct = await openCodeAssistStream({
                     accessToken: codeAssist.access_token,
