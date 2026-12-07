@@ -9,6 +9,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { StickyRouter } from '../../src/lib/pool/sticky-router.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { resolveOutboundSessionId } from '../../src/lib/identity/identity-rewrite.mjs'
 import { prepareCragPrintBody } from '../../src/lib/protocol/crag-print-prompt.mjs'
 
@@ -619,13 +620,22 @@ test('account1 quota exhausted rotates to account2 and commits final sticky', as
   assert.equal(attempts.items[1].terminalState, 'verified')
 })
 
-test('slot_busy spill serves the turn elsewhere but keeps the session pinned', async (t) => {
-  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-slot-busy-'))
-  const sticky = new StickyRouter({ dataDir, config: { sticky: { enabled: true } } })
-  t.after(() => {
-    sticky.db.close()
-    fs.rmSync(dataDir, { recursive: true, force: true })
+async function createTestStickyRouter(t, prefix) {
+  const testDb = await openTestDatabase({ prefix })
+  const sticky = new StickyRouter({
+    db: testDb.db,
+    pgPool: testDb.pgPool,
+    config: { sticky: { enabled: true } },
   })
+  t.after(async () => {
+    await sticky.flushPendingWrites()
+    await testDb.close()
+  })
+  return sticky
+}
+
+test('slot_busy spill serves the turn elsewhere but keeps the session pinned', async (t) => {
+  const sticky = await createTestStickyRouter(t, 'failover_slot_busy')
   const callerSession = 'slot-busy-caller'
   const stickyKey = sticky.canonicalSessionKey(callerSession)
   sticky.bind(stickyKey, { accountId: 'account-1', vmId: 'vm-01', sessionId: 'stored-home' }, { countHit: false })
@@ -684,12 +694,7 @@ test('slot_busy spill serves the turn elsewhere but keeps the session pinned', a
 })
 
 test('a late device-affinity hop does not overwrite a newer cross-account session pin', async (t) => {
-  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-device-move-race-'))
-  const sticky = new StickyRouter({ dataDir, config: { sticky: { enabled: true } } })
-  t.after(() => {
-    sticky.db.close()
-    fs.rmSync(dataDir, { recursive: true, force: true })
-  })
+  const sticky = await createTestStickyRouter(t, 'failover_device_move')
   const callerSession = 'device-move-race'
   const stickyKey = sticky.canonicalSessionKey(callerSession)
   sticky.bind(stickyKey, { accountId: 'account-1', vmId: 'vm-01', sessionId: 'old-outbound' }, { countHit: false })
@@ -1140,33 +1145,337 @@ function badGateway(message = 'net/http: timeout awaiting response headers') {
   }
 }
 
-test('an upstream 400 stops after one hop with the upstream body intact', async () => {
+test('signature error is repaired once on the same account when enabled', async () => {
   const scheduler = new Scheduler([candidate(1)])
   const runner = new FailoverRunner({ scheduler, config: { signature_repair: true } })
   let calls = 0
-  const upstream = {
-    type: 'error',
-    error: { type: 'invalid_request_error', message: 'thinking.signature: Field required' },
-  }
   const result = await runner.run({
-    requestId: 'req-400-stop',
+    requestId: 'req-4',
     canonicalBody: {
       model: 'claude-opus-test',
       thinking: { type: 'enabled' },
-      messages: [{ role: 'assistant', content: [{ type: 'thinking', thinking: 'x' }, { type: 'text', text: 'keep' }] }],
+      messages: [
+        {
+          role: 'assistant',
+          content: [
+            { type: 'thinking', thinking: 'x' },
+            { type: 'text', text: 'keep' },
+          ],
+        },
+      ],
+    },
+    model: 'claude-opus-test',
+    callAttempt: ({ body }) => {
+      calls++
+      if (calls === 1) {
+        return {
+          ok: false,
+          status: 400,
+          terminalState: 'rejected',
+          body: { error: { message: 'thinking.signature: Field required' } },
+        }
+      }
+      assert.equal(body.thinking, undefined)
+      assert.deepEqual(body.messages[0].content, [
+        { type: 'text', text: 'x' },
+        { type: 'text', text: 'keep' },
+      ])
+      return success('repaired')
+    },
+  })
+  assert.equal(result.ok, true)
+  assert.equal(result.attemptCount, 2)
+  assert.equal(calls, 2)
+})
+
+test('search history repair still runs when the rejected hop outlived the deadline', async () => {
+  const scheduler = new Scheduler([candidate(1)])
+  const runner = new FailoverRunner({ scheduler, config: { total_retry_deadline_ms: 20 } })
+  const bodies = []
+  const result = await runner.run({
+    requestId: 'req-search-slow-400',
+    canonicalBody: {
+      model: 'claude-opus-test',
+      messages: [
+        { role: 'user', content: 'find it' },
+        {
+          role: 'assistant',
+          content: [
+            { type: 'server_tool_use', id: 'srvtoolu_1', name: 'web_search', input: { query: 'mac mini' } },
+            {
+              type: 'web_search_tool_result',
+              tool_use_id: 'srvtoolu_1',
+              content: [{ type: 'web_search_result', title: 'T', url: 'https://a.example', encrypted_content: 'AAAA' }],
+            },
+            { type: 'text', text: 'found' },
+          ],
+        },
+        { role: 'user', content: 'go on' },
+      ],
+    },
+    model: 'claude-opus-test',
+    callAttempt: async ({ body }) => {
+      bodies.push(body)
+      if (bodies.length === 1) {
+        await new Promise((resolve) => setTimeout(resolve, 40))
+        return {
+          ok: false,
+          status: 400,
+          terminalState: 'rejected',
+          body: {
+            type: 'error',
+            error: {
+              type: 'invalid_request_error',
+              message: 'messages.1.content.0: Invalid `encrypted_content` in `search_result` block',
+            },
+          },
+        }
+      }
+      return success('repaired')
+    },
+  })
+  assert.equal(result.ok, true)
+  assert.equal(bodies.length, 2)
+  assert.equal(JSON.stringify(bodies[1]).includes('encrypted_content'), false)
+})
+
+function searchHistoryBody() {
+  return {
+    model: 'claude-opus-test',
+    messages: [
+      { role: 'user', content: 'find it' },
+      {
+        role: 'assistant',
+        content: [
+          { type: 'server_tool_use', id: 'srvtoolu_1', name: 'web_search', input: { query: 'release notes' } },
+          {
+            type: 'web_search_tool_result',
+            tool_use_id: 'srvtoolu_1',
+            content: [
+              { type: 'web_search_result', title: 'Release', url: 'https://a.example', encrypted_content: 'old' },
+            ],
+          },
+        ],
+      },
+      { role: 'user', content: 'summarize' },
+    ],
+  }
+}
+
+function rejectedSearch() {
+  return {
+    ok: false,
+    status: 400,
+    terminalState: 'rejected',
+    body: { error: { message: 'Invalid `encrypted_content` in `search_result` block' } },
+  }
+}
+
+test('confirmed search repair is reused for unchanged history on the next turn', async () => {
+  const runner = new FailoverRunner({ scheduler: new Scheduler([candidate(1)]) })
+  const history = searchHistoryBody()
+  let executions = 0
+  const execute = ({ body }) => {
+    executions++
+    if (JSON.stringify(body).includes('encrypted_content')) {
+      return rejectedSearch()
+    }
+    return success('release summary')
+  }
+  const args = { model: history.model, stickyKey: 'search-conversation', callAttempt: execute }
+  const first = await runner.run({ ...args, requestId: 'search-first', canonicalBody: history })
+  assert.equal(first.status, 200)
+  assert.equal(first.attemptCount, 2)
+  const beforeSecond = executions
+  const second = await runner.run({
+    ...args,
+    requestId: 'search-next',
+    canonicalBody: {
+      ...history,
+      messages: [
+        ...history.messages,
+        { role: 'assistant', content: 'release summary' },
+        { role: 'user', content: 'explain the changes' },
+      ],
+    },
+  })
+  assert.equal(second.status, 200)
+  assert.equal(executions - beforeSecond, 1, 'known rejected history must not make another failing upstream call')
+  assert.equal(second.attemptCount, 1)
+  assert.equal(history.messages[1].content[1].content[0].encrypted_content, 'old')
+})
+
+for (const changed of ['session', 'account', 'vm', 'model', 'credential', 'history', 'tools', 'new search']) {
+  test(`confirmed search repair does not rewrite a different ${changed}`, async () => {
+    const scheduler = new Scheduler([{ ...candidate(1), vm: { claude: { _token_version: 1 } } }])
+    const runner = new FailoverRunner({ scheduler })
+    const history = searchHistoryBody()
+    const args = { model: history.model, stickyKey: 'search-conversation', canonicalBody: history }
+    const first = await runner.run({
+      ...args,
+      requestId: 'learn-search',
+      callAttempt: ({ body }) => (JSON.stringify(body).includes('encrypted_content') ? rejectedSearch() : success()),
+    })
+    assert.equal(first.status, 200)
+    assert.equal(first.attemptCount, 2)
+    switch (changed) {
+      case 'session':
+        args.stickyKey = 'other-conversation'
+        break
+      case 'account':
+        scheduler.candidates[0].accountId = 'other-account'
+        break
+      case 'vm':
+        scheduler.candidates[0].vmId = 'other-vm'
+        break
+      case 'model':
+        args.model = history.model = 'claude-sonnet-test'
+        break
+      case 'credential':
+        scheduler.candidates[0].vm.claude._token_version = 2
+        break
+      case 'history':
+        history.messages[1].content[1].content[0].encrypted_content = 'new-ciphertext'
+        break
+      case 'tools':
+        history.tools = [{ name: 'extra', input_schema: { type: 'object' } }]
+        break
+      case 'new search':
+        history.messages.push(
+          { ...structuredClone(history.messages[1]), content: [{ type: 'search_result', encrypted_content: 'new' }] },
+          { role: 'user', content: 'continue' },
+        )
+        break
+    }
+    const result = await runner.run({
+      ...args,
+      requestId: 'fresh-search-contract',
+      callAttempt: ({ body }) => {
+        assert.deepEqual(body, history, 'a new execution context or search history must get its original opaque data')
+        return success('original history accepted')
+      },
+    })
+    assert.equal(result.status, 200)
+    assert.equal(result.attemptCount, 1)
+  })
+}
+
+test('failed search repair is not learned for the next turn', async () => {
+  const runner = new FailoverRunner({ scheduler: new Scheduler([candidate(1)]) })
+  const history = searchHistoryBody()
+  const args = { model: history.model, stickyKey: 'failed-search', canonicalBody: history }
+  const rejected = await runner.run({ ...args, requestId: 'failed-repair', callAttempt: rejectedSearch })
+  assert.equal(rejected.status, 400)
+  assert.equal(rejected.attemptCount, 2)
+  const accepted = await runner.run({
+    ...args,
+    requestId: 'next-after-failed-repair',
+    callAttempt: ({ body }) => {
+      assert.deepEqual(body, history)
+      return success('original accepted')
+    },
+  })
+  assert.equal(accepted.status, 200)
+  assert.equal(accepted.attemptCount, 1)
+})
+
+test('a confirmed search repair does not hide a later rejection or retry the same transformed body', async () => {
+  const runner = new FailoverRunner({ scheduler: new Scheduler([candidate(1)]) })
+  const history = searchHistoryBody()
+  const args = { model: history.model, stickyKey: 'changed-upstream', canonicalBody: history }
+  const learned = await runner.run({
+    ...args,
+    requestId: 'learned-search',
+    callAttempt: ({ body }) => (JSON.stringify(body).includes('encrypted_content') ? rejectedSearch() : success()),
+  })
+  assert.equal(learned.attemptCount, 2)
+  const rejected = await runner.run({ ...args, requestId: 'search-rejected-again', callAttempt: rejectedSearch })
+  assert.equal(rejected.status, 400)
+  assert.equal(rejected.attemptCount, 1)
+  const next = await runner.run({
+    ...args,
+    requestId: 'after-stale-search-repair',
+    callAttempt: ({ body }) => {
+      assert.deepEqual(body, history, 'a failed learned repair must be discarded')
+      return success('original accepted')
+    },
+  })
+  assert.equal(next.status, 200)
+})
+
+test('signature 400 is not repaired when signature_repair is off', async () => {
+  const scheduler = new Scheduler([{ ...candidate(1), vm: { family: 'codex', platform: 'openai' } }])
+  const runner = new FailoverRunner({ scheduler })
+  let calls = 0
+  const result = await runner.run({
+    requestId: 'req-sig-off',
+    canonicalBody: {
+      model: 'claude-opus-test',
+      thinking: { type: 'enabled' },
+      messages: [
+        {
+          role: 'assistant',
+          content: [
+            { type: 'thinking', thinking: 'x' },
+            { type: 'text', text: 'keep' },
+          ],
+        },
+      ],
     },
     model: 'claude-opus-test',
     callAttempt: () => {
       calls++
-      return { ok: false, status: 400, terminalState: 'rejected', body: upstream }
+      return {
+        ok: false,
+        status: 400,
+        terminalState: 'rejected',
+        body: { error: { message: 'thinking.signature: Field required' } },
+      }
     },
   })
-  assert.equal(calls, 1)
+  assert.equal(result.ok, false)
   assert.equal(result.status, 400)
-  assert.deepEqual(result.body, upstream)
-  assert.equal(result.policy?.action, 'stop')
-  assert.equal(result.policy?.reason, 'invalid_request')
-  assert.deepEqual(scheduler.cooldowns, [])
+  assert.equal(calls, 1)
+})
+
+test('cli-hop signature 400 is not repaired when signature_repair is off', async () => {
+  const scheduler = new Scheduler([
+    {
+      ...candidate(1),
+      vm: { inference_engine: 'rust' },
+    },
+  ])
+  const runner = new FailoverRunner({ scheduler })
+  let calls = 0
+  const result = await runner.run({
+    requestId: 'req-cli-hop-sig',
+    canonicalBody: {
+      model: 'claude-opus-test',
+      thinking: { type: 'enabled' },
+      messages: [
+        {
+          role: 'assistant',
+          content: [
+            { type: 'thinking', thinking: 'x' },
+            { type: 'text', text: 'keep' },
+          ],
+        },
+      ],
+    },
+    model: 'claude-opus-test',
+    callAttempt: () => {
+      calls++
+      return {
+        ok: false,
+        status: 400,
+        terminalState: 'rejected',
+        body: { error: { message: 'Invalid `signature` in `thinking` block' } },
+      }
+    },
+  })
+  assert.equal(result.ok, false)
+  assert.equal(result.status, 400)
+  assert.equal(calls, 1)
 })
 
 test('thinking-only hop moves to the next slot and returns the later text', async () => {
@@ -2645,11 +2954,53 @@ test('a slot that cannot refresh its credential hops and cools down', async () =
   assert.equal(scheduler.cooldowns[0].update.status, 'cooldown')
 })
 
-test('a signature 400 on replayed foreign thinking surfaces unchanged after one hop', async () => {
+test('credential_ensure_failed 400 reports auth_error (not client4xx) with 600s retry_after_sec to switchNode (#3123)', async () => {
+  const scheduler = new Scheduler([candidate(1), candidate(2)])
+  const switches = []
+  const baseRt = makeMockFailoverRuntime({ scheduler })
+  const rt = {
+    ...baseRt,
+    async switchNode(req, opts) {
+      switches.push(req)
+      return baseRt.switchNode(req, opts)
+    },
+  }
+  const runner = new FailoverRunner({ scheduler, schedulerRuntime: rt })
+  const result = await runner.run({
+    requestId: 'req-credential-ensure-rust-report',
+    canonicalBody: { model: 'claude-opus-test' },
+    model: 'claude-opus-test',
+    callAttempt: ({ candidate: selected }) => {
+      if (selected.accountId === 'account-1') {
+        return {
+          ok: false,
+          status: 400,
+          credential_ensure_failed: true,
+          terminalState: 'rejected',
+          body: {
+            type: 'error',
+            error: { type: 'worker_error', code: 'refresh_failed', message: 'OAuth refresh failed' },
+          },
+        }
+      }
+      return success()
+    },
+  })
+  assert.equal(result.ok, true)
+  assert.equal(result.accountId, 'account-2')
+  assert.equal(switches.length, 1)
+  assert.equal(switches[0].failure.http_status, 400)
+  assert.equal(switches[0].failure.error_class, 'auth_error')
+  assert.ok(
+    switches[0].failure.retry_after_sec >= 595 && switches[0].failure.retry_after_sec <= 605,
+    `expected ~600s retry_after_sec, got ${switches[0].failure.retry_after_sec}`,
+  )
+})
+
+test('signature 400 on a hop that replayed foreign thinking is stripped and retried with the switch off', async () => {
   const scheduler = new Scheduler([candidate(1)])
   const runner = new FailoverRunner({ scheduler })
-  let calls = 0
-  const upstream = { error: { message: 'messages.1.content.0: Invalid `signature` in `thinking` block' } }
+  const seen = []
   const result = await runner.run({
     requestId: 'req-foreign-sig',
     canonicalBody: {
@@ -2668,16 +3019,26 @@ test('a signature 400 on replayed foreign thinking surfaces unchanged after one 
       ],
     },
     model: 'claude-opus-test',
-    applyAttempt: (body) => ({ body, meta: { foreignThinking: true } }),
-    callAttempt: () => {
-      calls++
-      return { ok: false, status: 400, terminalState: 'error', body: upstream }
+    applyAttempt: (body, _selected, extra) => {
+      seen.push(extra.repairs)
+      return { body, meta: { foreignThinking: true } }
+    },
+    callAttempt: ({ body }) => {
+      if (seen.length === 1) {
+        return {
+          ok: false,
+          status: 400,
+          terminalState: 'error',
+          body: { error: { message: 'messages.1.content.0: Invalid `signature` in `thinking` block' } },
+        }
+      }
+      assert.deepEqual(body.messages[1].content, [{ type: 'text', text: 'keep' }])
+      return success('stripped')
     },
   })
-  assert.equal(calls, 1)
-  assert.equal(result.status, 400)
-  assert.deepEqual(result.body, upstream)
-  assert.equal(result.policy?.action, 'stop')
+  assert.equal(result.ok, true)
+  assert.equal(seen.length, 2)
+  assert.deepEqual(seen[1], [{ action: 'repair-and-retry', reason: 'signature_repairable' }])
 })
 
 test('signature 400 without foreign thinking still surfaces with the switch off', async () => {
@@ -3015,12 +3376,7 @@ test('successes that pass through the runner raise the floor, so an incident can
 })
 
 test('#1562: CRAG pre-first-frame SOCKS5/transport_error 502 fails over across sticky/affinity slots without ping-pong', async (t) => {
-  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-1562-socks5-'))
-  const sticky = new StickyRouter({ dataDir, config: { sticky: { enabled: true } } })
-  t.after(() => {
-    sticky.db.close()
-    fs.rmSync(dataDir, { recursive: true, force: true })
-  })
+  const sticky = await createTestStickyRouter(t, 'failover_1562_socks5')
 
   const createAffinityScheduler = () => {
     const cooled = new Map()
@@ -3597,7 +3953,6 @@ test('Requirement 4: 503 continuation_storage_error and WAL overloaded_error rec
 })
 
 test('L2-15a real bin/kin-scheduler: PoisonAbort rolls back prior hop DB and vm.json cooldowns and leaves current node clean', async (t) => {
-  const { createDatabase } = await import('../../src/lib/db/database.mjs')
   const { AccountRuntimeRepo } = await import('../../src/lib/db/repos/account-runtime-repo.mjs')
   const { PoolScheduler } = await import('../../src/lib/pool/pool-scheduler.mjs')
   const { createSchedulerRuntime, formatNodeKey } = await import('../../src/lib/scheduler/scheduler-runtime.mjs')
@@ -3614,7 +3969,8 @@ test('L2-15a real bin/kin-scheduler: PoisonAbort rolls back prior hop DB and vm.
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-l2-15a-'))
   const schedDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-l2-15a-sched-'))
   fs.mkdirSync(path.join(root, 'vms'), { recursive: true })
-  const db = createDatabase({ dbPath: path.join(schedDir, 'app.db') })
+  const testDb = await openTestDatabase({ prefix: 'failover_l2_15a' })
+  const db = testDb.db
   const runtimeRepo = new AccountRuntimeRepo(db)
 
   const writeSlot = (id, accId, priority) => {
@@ -3664,7 +4020,7 @@ test('L2-15a real bin/kin-scheduler: PoisonAbort rolls back prior hop DB and vm.
       await rt.shutdown({ drain: false, stopProcess: true })
     } catch {}
     try {
-      db.close()
+      await testDb.close()
     } catch {}
     fs.rmSync(root, { recursive: true, force: true })
     fs.rmSync(schedDir, { recursive: true, force: true })

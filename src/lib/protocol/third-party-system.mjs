@@ -17,7 +17,11 @@ import {
   CRS_OFFICIAL_CONTINUATION,
 } from '../identity/official-cc-system-2.1.241.mjs'
 import { CRS_OFFICIAL_AGENT_PROMPT_303 } from '../identity/official-cc-system-2.1.303-full.mjs'
-import { OFFICIAL_303_HARNESS, OFFICIAL_321_FULL_AGENT_PROMPT } from '../identity/official-profiles.mjs'
+import {
+  OFFICIAL_303_HARNESS,
+  OFFICIAL_321_FULL_AGENT_PROMPT,
+  OFFICIAL_321_LEGACY_SYSTEM_TEXTS,
+} from '../identity/official-profiles.mjs'
 import { claudeCodeOnlyFromRouting } from '../identity/claude-code-only.mjs'
 import {
   findSecurityMonitorSystemBlock,
@@ -44,6 +48,7 @@ const KNOWN_EXACT_OFFICIAL_SYSTEM_TEXTS = new Set(
     CRS_OFFICIAL_AGENT_PROMPT,
     CRS_OFFICIAL_AGENT_PROMPT_303,
     OFFICIAL_321_FULL_AGENT_PROMPT,
+    ...OFFICIAL_321_LEGACY_SYSTEM_TEXTS,
     CRS_AGENT_EXPANSION,
     CRS_OFFICIAL_CONTINUATION,
     OFFICIAL_303_HARNESS,
@@ -136,8 +141,6 @@ function isThirdPartyDropBoilerplate(rawText) {
  * prompt boilerplate (any low/high version) that must be dropped before fixed
  * 2.1.321 injection, vs. caller-appended/MCP/Cowork/auxiliary task instructions
  * that must be relocated into `<system-reminder>` on the first user turn.
- *
- * Parity SSOT: matches Go `protofront/internal/strip` 1:1.
  */
 export function isOfficialCcBoilerplateSystemBlock(rawText) {
   const cleaned = stripBillingLinesFromText(rawText)
@@ -215,12 +218,18 @@ function systemBlocks(system) {
   return []
 }
 
+function sanitizeMovedCacheControl(cacheControl) {
+  if (!cacheControl || typeof cacheControl !== 'object') return null
+  if (cacheControl.scope !== 'global') return cacheControl
+  const { scope: _dropped, ...rest } = cacheControl
+  return Object.keys(rest).length > 0 ? rest : null
+}
+
 function makeMovedTextBlock(text, cacheControl) {
   const wrapped = wrapSystemReminderText(text)
   if (!wrapped) return null
-  return cacheControl == null
-    ? { type: 'text', text: wrapped }
-    : { type: 'text', text: wrapped, cache_control: cacheControl }
+  const cc = sanitizeMovedCacheControl(cacheControl)
+  return cc == null ? { type: 'text', text: wrapped } : { type: 'text', text: wrapped, cache_control: cc }
 }
 
 /**
@@ -284,7 +293,8 @@ export function extractThirdPartySystemMessages(messages, { wrapReminder = true 
     if (!effective.trim()) return false
     const text = wrapReminder ? wrapSystemReminderText(effective) : effective
     if (!text) return false
-    moved.push(cacheControl == null ? { type: 'text', text } : { type: 'text', text, cache_control: cacheControl })
+    const cc = sanitizeMovedCacheControl(cacheControl)
+    moved.push(cc == null ? { type: 'text', text } : { type: 'text', text, cache_control: cc })
     movedAt.push(kept.length)
     return true
   }

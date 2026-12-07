@@ -5,6 +5,7 @@ import {
   CREDENTIAL_ENSURE_COOLDOWN_MS,
   classifyUpstreamResult,
   isPreFirstFrameTransportFailure,
+  repairAnthropicRequest,
   shouldContinue,
 } from '../../src/lib/pool/upstream-error-policy.mjs'
 import { classifyErrorClass } from '../../src/lib/scheduler/scheduler-runtime.mjs'
@@ -551,22 +552,75 @@ test('529 stays on the overload column and does not open the unit circuit', () =
   assert.equal(policy.decision.action, 'next_unit')
 })
 
-test('every upstream 400 stops without a rewrite', () => {
-  for (const message of [
-    'thinking.signature: Field required',
-    'messages.1.content.0: Invalid `signature` in `thinking` block',
-    'Conversation must end with a user message',
-    'messages.1.content.0: Invalid `encrypted_content` in `search_result` block',
-    'adaptive thinking is not supported on this model',
-    'temperature may only be set to 1 when thinking is enabled.',
-    'This model requires adaptive thinking and does not support forced tool_choice.',
-    'input_schema: additionalProperties is not supported',
-  ]) {
-    const policy = classifyUpstreamResult({ status: 400, body: { error: { message } } })
-    assert.equal(policy.action, 'stop', message)
-    assert.equal(policy.reason, 'invalid_request', message)
-    assert.equal(shouldContinue(policy), false, message)
-  }
+test('signature error has one scoped repair', () => {
+  const policy = classifyUpstreamResult(
+    {
+      status: 400,
+      body: { error: { message: 'thinking.signature: Field required' } },
+    },
+    { repaired: false, signatureRepair: true },
+  )
+  assert.equal(policy.action, 'repair-and-retry')
+  const body = repairAnthropicRequest(
+    {
+      thinking: { type: 'enabled', budget_tokens: 1000 },
+      messages: [
+        {
+          role: 'assistant',
+          content: [
+            { type: 'thinking', thinking: 'x' },
+            { type: 'text', text: 'keep' },
+          ],
+        },
+      ],
+    },
+    policy,
+  )
+  assert.equal(body.thinking, undefined)
+  assert.deepEqual(body.messages[0].content, [
+    { type: 'text', text: 'x' },
+    { type: 'text', text: 'keep' },
+  ])
+  const second = classifyUpstreamResult(
+    {
+      status: 400,
+      body: { error: { message: 'thinking.signature: Field required' } },
+    },
+    { repaired: true },
+  )
+  assert.equal(second.action, 'stop')
+})
+
+test('invalid thinking signature converts signed blocks to text', () => {
+  const policy = classifyUpstreamResult(
+    {
+      status: 400,
+      body: { error: { message: 'messages.1.content.0: Invalid `signature` in `thinking` block' } },
+    },
+    { signatureRepair: true },
+  )
+  assert.equal(policy.action, 'repair-and-retry')
+  const body = repairAnthropicRequest(
+    {
+      thinking: { type: 'adaptive' },
+      messages: [
+        {
+          role: 'assistant',
+          content: [
+            { type: 'thinking', thinking: 'draft', signature: 'bad_sig' },
+            { type: 'redacted_thinking', data: 'xx', signature: 'also_bad' },
+            { type: 'text', text: 'visible' },
+          ],
+        },
+      ],
+    },
+    policy,
+  )
+  assert.equal(body.thinking, undefined)
+  assert.deepEqual(body.messages[0].content, [
+    { type: 'text', text: 'draft' },
+    { type: 'text', text: 'visible' },
+  ])
 })
 
 test('fable 504 cools only the fable family', () => {
@@ -704,6 +758,7 @@ test('Usage Policy API Error stops the request and is cached with no expiry', ()
     assert.equal(policy.cooldownUntil, null)
     assert.equal(shouldContinue(policy), false)
     assert.equal(policy.decision.origin, 'client')
+    assert.notEqual(policy.action, 'repair-and-retry')
     assert.notEqual(policy.reason, 'invalid_request')
     assert.notEqual(policy.reason, 'provider_pause')
   }
@@ -762,6 +817,62 @@ test('content policy codes cache the prompt even when the kernel renames the cod
   assert.equal(policy.refusalTtlMs, 0)
   assert.equal(policy.decision.origin, 'client')
   assert.equal(shouldContinue(policy), false)
+})
+
+test('assistant prefill 400 is repairable', () => {
+  const policy = classifyUpstreamResult({
+    status: 400,
+    body: { error: { message: 'Conversation must end with a user message' } },
+  })
+  assert.equal(policy.action, 'repair-and-retry')
+  assert.equal(policy.reason, 'prefill_repairable')
+  const body = repairAnthropicRequest(
+    {
+      messages: [
+        { role: 'user', content: [{ type: 'text', text: 'hi' }] },
+        { role: 'assistant', content: [{ type: 'text', text: 'hello' }] },
+      ],
+    },
+    policy,
+  )
+  assert.equal(body.messages.at(-1).role, 'user')
+})
+
+test('invalid encrypted_content flattens the replayed search history once', () => {
+  const result = {
+    status: 400,
+    body: { error: { message: 'messages.1.content.0: Invalid `encrypted_content` in `search_result` block' } },
+  }
+  const policy = classifyUpstreamResult(result)
+  assert.equal(policy.action, 'repair-and-retry')
+  assert.equal(policy.reason, 'search_repairable')
+  const body = repairAnthropicRequest(
+    {
+      messages: [
+        { role: 'user', content: [{ type: 'text', text: '搜索最新公告' }] },
+        {
+          role: 'assistant',
+          content: [
+            { type: 'server_tool_use', id: 'srvtoolu_1', name: 'web_search', input: { query: 'news' } },
+            {
+              type: 'web_search_tool_result',
+              tool_use_id: 'srvtoolu_1',
+              content: [{ type: 'web_search_result', title: 'T', url: 'https://a.co', encrypted_content: 'AAAA' }],
+            },
+          ],
+        },
+        { role: 'user', content: [{ type: 'text', text: '继续' }] },
+      ],
+    },
+    policy,
+  )
+  assert.equal(JSON.stringify(body).includes('encrypted_content'), false)
+  assert.equal(
+    body.messages[1].content.every((block) => block.type === 'text'),
+    true,
+  )
+
+  assert.equal(classifyUpstreamResult(result, { repaired: true }).action, 'stop')
 })
 
 test('401 with refresh asks for one same-unit refresh instead of permanent revoke', () => {
@@ -888,6 +999,21 @@ test('non-fable 403 still cools the credential', () => {
   assert.equal(policy.scope, 'credential')
 })
 
+test('empty thinking history after repair gets a placeholder', () => {
+  const body = repairAnthropicRequest(
+    {
+      messages: [
+        {
+          role: 'assistant',
+          content: [{ type: 'thinking', thinking: '', signature: 'x' }],
+        },
+      ],
+    },
+    { action: 'repair-and-retry' },
+  )
+  assert.deepEqual(body.messages[0].content, [{ type: 'text', text: '(assistant content removed)' }])
+})
+
 const SIGNATURE_400 = {
   status: 400,
   body: {
@@ -905,13 +1031,35 @@ test('signature 400 is passed through by default', () => {
   assert.equal(shouldContinue(policy), false)
 })
 
-test('signatureRepair no longer changes the 400 verdict', () => {
-  for (const signatureRepair of [true, false]) {
-    const policy = classifyUpstreamResult(SIGNATURE_400, { model: 'claude-sonnet-5', signatureRepair })
-    assert.equal(policy.action, 'stop')
-    assert.equal(policy.reason, 'invalid_request')
-    assert.equal(shouldContinue(policy), false)
-  }
+test('signatureRepair=true repairs and retries the signature 400', () => {
+  const policy = classifyUpstreamResult(SIGNATURE_400, {
+    model: 'claude-sonnet-5',
+    signatureRepair: true,
+  })
+  assert.equal(policy.reason, 'signature_repairable')
+  assert.equal(policy.action, 'repair-and-retry')
+})
+
+test('signatureRepair=false passes the upstream signature 400 back to the caller', () => {
+  const policy = classifyUpstreamResult(SIGNATURE_400, {
+    model: 'claude-sonnet-5',
+    signatureRepair: false,
+  })
+  assert.equal(policy.reason, 'invalid_request')
+  assert.equal(policy.action, 'stop')
+  assert.equal(shouldContinue(policy), false)
+})
+
+test('signatureRepair=false leaves the other 400 repairs alone', () => {
+  const policy = classifyUpstreamResult(
+    {
+      status: 400,
+      body: { error: { message: 'Invalid `encrypted_content` in `search_result` block' } },
+    },
+    { model: 'claude-sonnet-5', signatureRepair: false },
+  )
+  assert.equal(policy.reason, 'search_repairable')
+  assert.equal(policy.action, 'repair-and-retry')
 })
 
 test('org OAuth refusal pauses the seat and hops instead of returning the 403', () => {
@@ -1250,26 +1398,30 @@ test('#1562: committed or post-first-byte streams are not classified as pre-firs
 test('upstream 400/403 count toward unit circuit while local validation, refusals, license and first repairable 400 do not', () => {
   const now = 1_700_000_000_000
 
-  // Upstream generic 400 stops (no failover) and is relayed unchanged.
+  // Upstream generic 400 stops (no failover) and counts toward circuit.
   const generic400 = classifyUpstreamResult(
     { status: 400, body: { error: { type: 'invalid_request_error', message: 'bad upstream payload' } } },
     { model: 'claude-sonnet-5', now },
   )
   assert.equal(generic400.action, 'stop')
   assert.equal(generic400.reason, 'invalid_request')
-  assert.equal(generic400.circuit, undefined)
+  assert.equal(generic400.circuit, true)
   assert.equal(shouldContinue(generic400), false)
 
-  // The gateway never rewrites and resends a 400: repair state does not change the verdict.
-  for (const repaired of [false, true]) {
-    const policy = classifyUpstreamResult(
-      { status: 400, body: { error: { message: 'Conversation must end with a user message' } } },
-      { repaired, now },
-    )
-    assert.equal(policy.action, 'stop')
-    assert.equal(policy.reason, 'invalid_request')
-    assert.equal(policy.circuit, undefined)
-  }
+  // First-attempt repairable 400 does NOT count; post-repair 400 DOES count.
+  const firstRepairable = classifyUpstreamResult(
+    { status: 400, body: { error: { message: 'Conversation must end with a user message' } } },
+    { repaired: false, now },
+  )
+  assert.equal(firstRepairable.action, 'repair-and-retry')
+  assert.equal(firstRepairable.circuit, undefined)
+  const postRepair400 = classifyUpstreamResult(
+    { status: 400, body: { error: { message: 'Conversation must end with a user message' } } },
+    { repaired: true, now },
+  )
+  assert.equal(postRepair400.action, 'stop')
+  assert.equal(postRepair400.reason, 'invalid_request')
+  assert.equal(postRepair400.circuit, true)
 
   // Upstream 400 credential_ensure_failed and organization_disabled count toward circuit.
   const ensure400 = classifyUpstreamResult(
@@ -1379,7 +1531,7 @@ test('deterministic request-schema 400s stop without tripping unit circuits', ()
     )
     assert.equal(policy.scope, 'request', label)
     assert.equal(policy.action, 'stop', label)
-    assert.equal(policy.reason, 'invalid_request', label)
+    assert.equal(policy.reason, 'invalid_request_schema', label)
     assert.equal(policy.cooldownUntil, null, label)
     assert.equal(policy.circuit, undefined, label)
     assert.equal(shouldContinue(policy), false, label)
@@ -1573,4 +1725,42 @@ test('CRAG 409 principal_identity_drift fails over as worker error and is not cl
   )
   assert.equal(other409.action, 'stop')
   assert.equal(other409.scope, 'request')
+})
+
+test('classifyErrorClass maps 400 credential refresh failures to auth_error without breaking client4xx (#3123)', () => {
+  for (const [errorCode, reason] of [
+    ['refresh_failed', 'credential_refresh_failed'],
+    ['credential_refresh_failed', 'credential_refresh_failed'],
+    ['oauth_refresh_failed', 'oauth_refresh_failed'],
+    ['invalid_refresh_token', ''],
+    ['credential_required', ''],
+  ]) {
+    assert.equal(
+      classifyErrorClass({
+        status: 400,
+        errorCode,
+        reason,
+        upstreamType: 'worker_error',
+      }),
+      'auth_error',
+      `expected auth_error for errorCode=${errorCode} reason=${reason}`,
+    )
+  }
+
+  for (const [errorCode, reason, upstreamType] of [
+    ['invalid_request_error', '', 'invalid_request_error'],
+    ['bad_request', 'bad_request', ''],
+    ['', '', ''],
+  ]) {
+    assert.equal(
+      classifyErrorClass({
+        status: 400,
+        errorCode,
+        reason,
+        upstreamType,
+      }),
+      'client4xx',
+      `expected client4xx for errorCode=${errorCode} reason=${reason}`,
+    )
+  }
 })

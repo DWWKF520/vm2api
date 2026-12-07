@@ -37,6 +37,40 @@ export function isFableCreditsRequiredMessage(message) {
   return !/\bfast (?:mode|request)/i.test(text) && FABLE_CREDITS_PATTERNS.some((pattern) => pattern.test(text))
 }
 
+const SIGNATURE_PATTERNS = [
+  /signature/i,
+  /expected[`\s].*thinking/i,
+  /cannot be modified/i,
+  /must contain thinking/i,
+  /each thinking block/i,
+]
+
+const PREFILL_PATTERNS = [
+  /conversation must (?:end|start)/i,
+  /final (?:assistant )?message/i,
+  /messages?:.*(?:end|start).*(?:user|assistant)/i,
+  /must (?:end|start) with a user/i,
+]
+
+const TOOL_PAIR_PATTERNS = [/tool_use.*tool_result/i, /tool_result.*(?:required|missing|expected)/i, /tool_use_id/i]
+
+const SCHEMA_PATTERNS = [/additionalProperties/i, /output_config/i]
+
+// Replayed search history encrypted for another account/organization.
+const SEARCH_HISTORY_PATTERNS = [/encrypted_content/i, /`?search_result`?\s+block/i, /web_search_result/i]
+
+const ADAPTIVE_PATTERNS = [/adaptive thinking/i, /thinking\.type.*adaptive/i, /does not support adaptive/i]
+
+// The upstream refuses the sampling fields themselves, not their values: a
+// relay or vendor model that rejects `temperature` outright, or one that only
+// accepts temperature=1 under thinking. Pinning the mimicry value again would
+// be refused the same way, so the retry carries no sampling at all.
+const SAMPLING_PATTERNS = [
+  /`?(?:temperature|top_p|top_k)`?\s+(?:is|are)\s+(?:deprecated|not supported)/i,
+  /`?(?:temperature|top_p|top_k)`?\s+may only be set to/i,
+  /(?:does not support|unsupported)[^.]*\b(?:temperature|top_p|top_k)\b/i,
+]
+
 const ORGANIZATION_DISABLED_PATTERNS = [
   /organization has been disabled/i,
   /oauth authentication is currently not allowed/i,
@@ -425,11 +459,11 @@ function classifyUpstreamResultRaw(
     model = null,
     requestBody = null,
     now = Date.now(),
+    repaired = false,
     hasRefresh = null,
     oauth401CooldownMs = DEFAULT_OAUTH_401_COOLDOWN_MS,
     credentialGeneration = null,
     priorAuth401Generation = null,
-    repaired = false,
     signatureRepair = false,
     disableRequestRepair = false,
     usage = null,
@@ -726,10 +760,107 @@ function classifyUpstreamResultRaw(
       reason: isTimeoutFailure(workerCode, message) ? 'worker_timeout' : 'worker_transport_failure',
     })
   }
-  // The gateway forwards caller parameters as sent, so a 400 is the caller's
-  // contract or the upstream's verdict. Never rewrite and never resend it.
-  if (status === 400)
-    return { scope: 'request', action: 'stop', reason: 'invalid_request', cooldownUntil: null }
+  if (status === 400) {
+    if (code === 'invalid_kernel_request' || code === 'unsupported_capability' || code === 'thinking_incompatible') {
+      return {
+        scope: 'request',
+        action: 'stop',
+        reason:
+          code === 'thinking_incompatible'
+            ? 'thinking_incompatible'
+            : code === 'unsupported_capability'
+              ? 'unsupported_capability'
+              : 'invalid_request',
+        cooldownUntil: null,
+      }
+    }
+    const hay = `${code} ${message}`
+    // Default off. Turning this on drops thinking history and retries, so the
+    // client sees 200 and never learns the upstream rejected the signature.
+    // Probe / forged signatures need the 400. Search / prefill / tool-pair
+    // / schema / adaptive repairs are independent of this switch, except when
+    // `disableRequestRepair` (crag_strict_passthrough) turns all silent 400 repairs off.
+    if (
+      !repaired &&
+      !disableRequestRepair &&
+      signatureRepair &&
+      SIGNATURE_PATTERNS.some((pattern) => pattern.test(hay))
+    ) {
+      return {
+        scope: 'request',
+        action: 'repair-and-retry',
+        reason: 'signature_repairable',
+        cooldownUntil: null,
+      }
+    }
+    if (!repaired && !disableRequestRepair && SEARCH_HISTORY_PATTERNS.some((pattern) => pattern.test(hay))) {
+      return {
+        scope: 'request',
+        action: 'repair-and-retry',
+        reason: 'search_repairable',
+        cooldownUntil: null,
+      }
+    }
+    if (!repaired && !disableRequestRepair && PREFILL_PATTERNS.some((pattern) => pattern.test(hay))) {
+      return {
+        scope: 'request',
+        action: 'repair-and-retry',
+        reason: 'prefill_repairable',
+        cooldownUntil: null,
+      }
+    }
+    if (!repaired && !disableRequestRepair && TOOL_PAIR_PATTERNS.some((pattern) => pattern.test(hay))) {
+      return {
+        scope: 'request',
+        action: 'repair-and-retry',
+        reason: 'tool_pair_repairable',
+        cooldownUntil: null,
+      }
+    }
+    if (!repaired && !disableRequestRepair && SCHEMA_PATTERNS.some((pattern) => pattern.test(hay))) {
+      return {
+        scope: 'request',
+        action: 'repair-and-retry',
+        reason: 'schema_repairable',
+        cooldownUntil: null,
+      }
+    }
+    if (!repaired && !disableRequestRepair && SAMPLING_PATTERNS.some((pattern) => pattern.test(hay))) {
+      return {
+        scope: 'request',
+        action: 'repair-and-retry',
+        reason: 'sampling_repairable',
+        cooldownUntil: null,
+      }
+    }
+    if (!repaired && !disableRequestRepair && ADAPTIVE_PATTERNS.some((pattern) => pattern.test(hay))) {
+      if (requestBody && !canRepairAdaptiveThinking(requestBody, model)) {
+        return {
+          scope: 'request',
+          action: 'stop',
+          reason: 'thinking_incompatible',
+          cooldownUntil: null,
+        }
+      }
+      return {
+        scope: 'request',
+        action: 'repair-and-retry',
+        reason: 'thinking_repairable',
+        cooldownUntil: null,
+      }
+    }
+    // Deterministic Pydantic / request-schema validation 400s fail identically on
+    // every healthy slot, so they must not trip the unit circuit breaker.
+    if (isDeterministicRequestSchema400(message)) {
+      return {
+        scope: 'request',
+        action: 'stop',
+        reason: 'invalid_request_schema',
+        cooldownUntil: null,
+      }
+    }
+    return { scope: 'request', action: 'stop', reason: 'invalid_request', cooldownUntil: null, circuit: true }
+  }
   if (status === 401) return classifyOAuth401(hasRefresh, hay)
   if (status === 403) {
     if (isProxyEdge403Text(message)) {

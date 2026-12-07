@@ -377,7 +377,13 @@ export function classifyErrorClass({
   }
   if (/quota_exhausted|account_quota_exhausted|insufficient_quota|usage_limit/.test(sig)) return 'quota_exhausted'
   if (st === 429 || /rate_limit/.test(sig)) return 'rate_limit429'
-  if (st === 401 || st === 403 || /auth_error|authentication|unauthorized|permission_denied|oauth_required/.test(sig)) {
+  if (
+    st === 401 ||
+    st === 403 ||
+    /auth_error|authentication|unauthorized|permission_denied|oauth_required|credential_refresh_failed|oauth_refresh_failed|refresh_failed|invalid_refresh_token|credential_required/.test(
+      sig,
+    )
+  ) {
     return 'auth_error'
   }
   if (/principal_identity_drift|drifted from locked principal/.test(sig)) return 'server5xx'
@@ -3319,6 +3325,12 @@ export class SchedulerRuntime {
       const quotaOverride = !codex ? vmQuotaOverrideOf(vm) : null
       const modelAllowlist = normalizeModelAllowlist(vm)
       const extCount = Number(externalVms?.[vm.id] ?? externalVms?.[node_key] ?? 0)
+      const rustAnthropicDataplane =
+        process.env.KIN_GATEWAY_EMBEDDED === '1' &&
+        String(process.env.KIN_RUST_DATAPLANE_MODE || '')
+          .trim()
+          .toLowerCase() === 'anthropic'
+      const omitDynamicQuota = rustAnthropicDataplane && !codex
       const update = {
         node_key,
         schedulable,
@@ -3326,24 +3338,28 @@ export class SchedulerRuntime {
         active_hours_ok: Boolean(activeHoursRes.active),
         active_hours_window: activeHoursWindow,
         host_memory_pressure: Boolean(hostMemoryPressure),
-        new_sessions_blocked: newSessionsBlocked,
         proxy_ready: !blockedProxy,
         crag_license_ok: cragLicenseOk,
         external_in_flight: Number.isFinite(extCount) && extCount > 0 ? Math.floor(extCount) : 0,
         plan_tier: planTier,
         model_allowlist: modelAllowlist,
-        quota_reset_5h_at_ms: reset5hMs,
-        quota_reset_7d_at_ms: reset7dMs,
+      }
+      if (!omitDynamicQuota) {
+        update.new_sessions_blocked = newSessionsBlocked
+        update.quota_reset_5h_at_ms = reset5hMs
+        update.quota_reset_7d_at_ms = reset7dMs
       }
       if (!codex) {
         update.quota_override = quotaOverride
-        if (dailySessionsUsed != null) update.daily_sessions_used = dailySessionsUsed
+        if (!omitDynamicQuota && dailySessionsUsed != null) update.daily_sessions_used = dailySessionsUsed
       }
-      if (u5 != null) update.quota_util_5h_pct = u5
-      if (u7 != null) update.quota_util_7d_pct = u7
-      if (uFable7d != null) update.quota_fable_util_7d_pct = uFable7d
+      if (!omitDynamicQuota) {
+        if (u5 != null) update.quota_util_5h_pct = u5
+        if (u7 != null) update.quota_util_7d_pct = u7
+        if (uFable7d != null) update.quota_fable_util_7d_pct = uFable7d
+      }
       Object.assign(update, tempUnschedulableTelemetryFields(vm, now))
-      if (!codex) {
+      if (!codex && !omitDynamicQuota) {
         const cachedHealth =
           gateCtx.poolScheduler?.healthCache?.get?.(vm.id)?.value ??
           (gateCtx.projectRoot
@@ -3403,10 +3419,29 @@ export class SchedulerRuntime {
       })
     }
 
+    const rustAnthropicDataplane =
+      process.env.KIN_GATEWAY_EMBEDDED === '1' &&
+      String(process.env.KIN_RUST_DATAPLANE_MODE || '')
+        .trim()
+        .toLowerCase() === 'anthropic'
     const endpoints = this.#loadApiEndpoints()
     for (const ep of endpoints) {
       const upd = buildApiEndpointTelemetryUpdate(ep, now)
-      if (upd) updates.push(upd)
+      if (upd) {
+        if (rustAnthropicDataplane) {
+          delete upd.quota_util_5h_pct
+          delete upd.quota_util_7d_pct
+          delete upd.quota_fable_util_7d_pct
+          delete upd.quota_reset_5h_at_ms
+          delete upd.quota_reset_7d_at_ms
+          delete upd.new_sessions_blocked
+          delete upd.daily_sessions_used
+          delete upd.kernel_busy
+          delete upd.runtime_max_concurrency
+          delete upd.model_group_quotas
+        }
+        updates.push(upd)
+      }
     }
 
     return updates
@@ -3956,7 +3991,8 @@ export class SchedulerRuntime {
       }
     }
     if (!batch.length) return { ok: true, updated: 0 }
-    const res = await this.#client.pushTelemetry(batch)
+    const payload = process.env.KIN_GATEWAY_EMBEDDED === '1' ? { source: 'control_plane', nodes: batch } : batch
+    const res = await this.#client.pushTelemetry(payload)
     this.invalidateLiveSnapshot()
     return res
   }

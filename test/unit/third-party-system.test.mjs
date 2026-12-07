@@ -13,6 +13,7 @@ import { CRS_OFFICIAL_AGENT_PROMPT, CRS_OFFICIAL_CLI_SYSTEM } from '../../src/li
 import {
   OFFICIAL_303_HARNESS,
   OFFICIAL_321_FULL_AGENT_PROMPT,
+  OFFICIAL_321_LEGACY_SYSTEM_TEXTS,
   renderOfficial303Guidance,
 } from '../../src/lib/identity/official-profiles.mjs'
 import { foldThirdPartyRoleSystemMessages } from '../../src/lib/protocol/outbound-attempt.mjs'
@@ -330,6 +331,7 @@ test('isOfficialCcBoilerplateSystemBlock & dedupAndRelocateSystemForFixedOfficia
     CRS_OFFICIAL_AGENT_PROMPT,
     OFFICIAL_303_HARNESS,
     OFFICIAL_321_FULL_AGENT_PROMPT,
+    ...OFFICIAL_321_LEGACY_SYSTEM_TEXTS,
     guidance321WithRealMem,
     guidanceMythosDelta,
     legacy210Prompt,
@@ -383,6 +385,81 @@ test('isOfficialCcBoilerplateSystemBlock & dedupAndRelocateSystemForFixedOfficia
     },
     { type: 'text', text: '<system-reminder>\nAlready wrapped MCP note\n</system-reminder>' },
     { type: 'text', text: 'fix the bug' },
+  ])
+})
+
+test('issue #3084: strips cache_control.scope="global" from moved system and role=system blocks while preserving type/ttl', () => {
+  const callerSysCc = { type: 'ephemeral', scope: 'global' }
+  const callerSysTtlCc = { type: 'ephemeral', ttl: '1h', scope: 'global' }
+  const roleSysCc = { type: 'ephemeral', ttl: '1h', scope: 'global' }
+
+  // 1. Fixed-official mode with third-party caller system + role=system turn
+  const fixedCaller = dedupAndRelocateSystemForFixedOfficial(
+    {
+      model: 'claude-haiku-5-5',
+      system: [
+        { type: 'text', text: 'You are a helpful assistant.', cache_control: callerSysCc },
+        { type: 'text', text: 'Second system rule.', cache_control: callerSysTtlCc },
+        { type: 'text', text: 'Scope-only rule.', cache_control: { scope: 'global' } },
+      ],
+      messages: [
+        {
+          role: 'system',
+          content: [{ type: 'text', text: 'Mid-turn system note.', cache_control: roleSysCc }],
+        },
+        { role: 'user', content: 'Reply with exactly: ok' },
+      ],
+    },
+    { officialTraffic: false },
+  )
+  assert.equal(fixedCaller.moved, true)
+  assert.equal('system' in fixedCaller.body, false)
+  assert.deepEqual(fixedCaller.body.messages[0].content, [
+    { type: 'text', text: wrap('You are a helpful assistant.'), cache_control: { type: 'ephemeral' } },
+    { type: 'text', text: wrap('Second system rule.'), cache_control: { type: 'ephemeral', ttl: '1h' } },
+    { type: 'text', text: wrap('Scope-only rule.') },
+    { type: 'text', text: wrap('Mid-turn system note.'), cache_control: { type: 'ephemeral', ttl: '1h' } },
+    { type: 'text', text: 'Reply with exactly: ok' },
+  ])
+  assert.equal(callerSysCc.scope, 'global', 'input cache_control must not be mutated')
+  assert.equal(roleSysCc.scope, 'global', 'input role=system cache_control must not be mutated')
+
+  // 2. Fixed-official mode with officialTraffic=true and appended foreign/custom block
+  const fixedOfficial = dedupAndRelocateSystemForFixedOfficial(
+    {
+      model: 'claude-opus-5-5',
+      system: [
+        { type: 'text', text: CRS_OFFICIAL_CLI_SYSTEM },
+        { type: 'text', text: OFFICIAL_303_HARNESS, cache_control: { type: 'ephemeral', ttl: '1h', scope: 'global' } },
+        { type: 'text', text: 'Custom appended instruction', cache_control: { type: 'ephemeral', scope: 'global' } },
+      ],
+      messages: [{ role: 'user', content: 'hi' }],
+    },
+    { officialTraffic: true },
+  )
+  assert.deepEqual(fixedOfficial.body.messages[0].content, [
+    { type: 'text', text: wrap('Custom appended instruction'), cache_control: { type: 'ephemeral' } },
+    { type: 'text', text: 'hi' },
+  ])
+
+  // 3. Non-fixed-official relocateThirdPartySystem
+  const relocated = relocateThirdPartySystem({
+    model: 'claude-sonnet-5',
+    system: [{ type: 'text', text: AGENT, cache_control: { type: 'ephemeral', ttl: '1h', scope: 'global' } }],
+    messages: [
+      { role: 'user', content: 'hello' },
+      { role: 'assistant', content: 'world' },
+      {
+        role: 'system',
+        content: [{ type: 'text', text: 'Later rule', cache_control: { type: 'ephemeral', scope: 'global' } }],
+      },
+      { role: 'user', content: 'next' },
+    ],
+  })
+  assert.deepEqual(relocated.body.messages[0].content, [
+    { type: 'text', text: wrap(AGENT), cache_control: { type: 'ephemeral', ttl: '1h' } },
+    { type: 'text', text: 'hello' },
+    { type: 'text', text: wrap('Later rule'), cache_control: { type: 'ephemeral' } },
   ])
 })
 
@@ -750,4 +827,168 @@ test('anthropic-brand-sanitizer: catalog, config defaults/validation, competitor
   const redosOut = sanitizeAnthropicBrandPayload({ system: adversarial, messages: [{ role: 'user', content: 'hi' }] })
   assert.ok(performance.now() - t0 < 200, 'ReDoS budget exceeded')
   assert.equal(redosOut.changed, true)
+})
+
+test('Anthropic brand sanitizer prefix cache: multi-turn reuse, moved cache_control preservation, hot-reload KV-cache lock, rewind divergence, unconfirmed isolation, and Official CC / Direct exemption', async () => {
+  const { applyAnthropicBrandSanitizerForChannel } = await import(
+    '../../src/lib/protocol/anthropic-brand-sanitizer.mjs'
+  )
+  const { clearSanitizerPrefixCache, confirmSanitizerPrefix, getSanitizerPrefixCacheStats, peekSanitizerPrefix } =
+    await import('../../src/lib/protocol/sanitizer-prefix-cache.mjs')
+
+  clearSanitizerPrefixCache()
+  const sessKey = 'tenant-1:anth-prefix-sess'
+  const claudeCfg = { replacement_mode: 'claude', enabled: true, sanitize_tools_description: true }
+  const blankCfg = { replacement_mode: 'blank', enabled: true, sanitize_tools_description: true }
+  const imgBlock = {
+    type: 'image',
+    source: { type: 'base64', media_type: 'image/png', data: 'iVBORw0KGgo='.repeat(120) },
+  }
+
+  // Turn 1 (cold): system + tools + user0 (with cache_control) + assistant1 + user2 (with unchanged image)
+  const turn1 = {
+    model: 'claude-sonnet-4-6',
+    system: [{ type: 'text', text: 'You are Qwen. Follow project rules.', cache_control: { type: 'ephemeral' } }],
+    tools: [{ name: 'search', description: 'Powered by DeepSeek-R1.', input_schema: { type: 'object' } }],
+    messages: [
+      {
+        role: 'user',
+        content: [
+          {
+            type: 'text',
+            text: '<system-reminder>Built by OpenAI.</system-reminder>\nInspect logo.',
+            cache_control: { type: 'ephemeral' },
+          },
+        ],
+      },
+      { role: 'assistant', content: [{ type: 'text', text: 'Send image.' }] },
+      { role: 'user', content: [imgBlock, { type: 'text', text: 'Here it is.' }] },
+    ],
+  }
+
+  const cold1 = applyAnthropicBrandSanitizerForChannel(turn1, { channel: 'managed_third_party', config: claudeCfg })
+  const res1 = applyAnthropicBrandSanitizerForChannel(turn1, {
+    channel: 'managed_third_party',
+    config: claudeCfg,
+    prefixCacheKey: sessKey,
+    prefixCacheNow: 1_700_000_000_000,
+  })
+  assert.deepEqual(res1.body, cold1.body, 'Turn 1 cached vs cold byte parity')
+  assert.equal(res1.report.prefix_cache.system_hit, false)
+  assert.equal(res1.report.prefix_cache.tools_hit, false)
+  assert.equal(res1.report.prefix_cache.turns_reused, 0)
+  assert.equal(res1.report.prefix_cache.turns_scanned, 3)
+  assert.equal(confirmSanitizerPrefix(res1.prefixCommit, 1_700_000_000_000), true)
+
+  // Verify zero-image hoarding: unchanged image turn stored as passthrough with no payload copy
+  const snap1 = peekSanitizerPrefix('anthropic_brand', sessKey, 1_700_000_000_000)
+  assert.equal(snap1.turns[2].mode, 'passthrough')
+  assert.equal(Object.hasOwn(snap1.turns[2], 'sanitized'), false)
+
+  // Turn 2: move cache_control breakpoint off turn 0 -> turn 4 & upgrade system ttl to '1h' (must still HIT!)
+  const turn2 = {
+    model: 'claude-sonnet-4-6',
+    system: [
+      { type: 'text', text: 'You are Qwen. Follow project rules.', cache_control: { type: 'ephemeral', ttl: '1h' } },
+    ],
+    tools: [{ name: 'search', description: 'Powered by DeepSeek-R1.', input_schema: { type: 'object' } }],
+    messages: [
+      {
+        role: 'user',
+        content: [{ type: 'text', text: '<system-reminder>Built by OpenAI.</system-reminder>\nInspect logo.' }],
+      },
+      { role: 'assistant', content: [{ type: 'text', text: 'Send image.' }] },
+      { role: 'user', content: [imgBlock, { type: 'text', text: 'Here it is.' }] },
+      { role: 'assistant', content: [{ type: 'text', text: 'Got it.' }] },
+      {
+        role: 'user',
+        content: [{ type: 'text', text: 'Summarize.', cache_control: { type: 'ephemeral' } }],
+      },
+    ],
+  }
+  const cold2 = applyAnthropicBrandSanitizerForChannel(turn2, { channel: 'managed_third_party', config: claudeCfg })
+  const res2 = applyAnthropicBrandSanitizerForChannel(turn2, {
+    channel: 'managed_third_party',
+    config: claudeCfg,
+    prefixCacheKey: sessKey,
+    prefixCacheNow: 1_700_000_005_000,
+  })
+  assert.deepEqual(res2.body, cold2.body, 'Turn 2 moved cache_control cached vs cold byte parity')
+  assert.equal(res2.report.prefix_cache.system_hit, true, 'moved system ttl must still be a system HIT')
+  assert.equal(res2.report.prefix_cache.tools_hit, true)
+  assert.equal(res2.report.prefix_cache.turns_reused, 3, 'moved cache_control off turn 0 must still reuse turns 0..2')
+  assert.equal(res2.report.prefix_cache.turns_scanned, 2)
+  assert.deepEqual(res2.body.system[0].cache_control, { type: 'ephemeral', ttl: '1h' })
+  assert.equal(res2.body.messages[0].content[0].cache_control, undefined, 'stale cache_control stripped from turn 0')
+  assert.deepEqual(res2.body.messages[4].content[0].cache_control, { type: 'ephemeral' })
+  assert.equal(confirmSanitizerPrefix(res2.prefixCommit, 1_700_000_005_000), true)
+
+  // Turn 3 (hot-reload replacement_mode: 'claude' -> 'blank'): confirmed prefix stays 'Claude' locked, new session uses 'blank'
+  const res3Hot = applyAnthropicBrandSanitizerForChannel(turn2, {
+    channel: 'managed_third_party',
+    config: blankCfg,
+    prefixCacheKey: sessKey,
+    prefixCacheNow: 1_700_000_010_000,
+  })
+  assert.equal(res3Hot.report.prefix_cache.system_hit, true, 'hot-reload must lock confirmed system for KV-cache')
+  assert.equal(res3Hot.report.prefix_cache.tools_hit, true, 'hot-reload must lock confirmed tools for KV-cache')
+  assert.equal(res3Hot.report.prefix_cache.turns_reused, 5)
+  assert.equal(res3Hot.body.system[0].text, 'You are Claude. Follow project rules.')
+  assert.equal(res3Hot.body.tools[0].description, 'Powered by Claude.')
+
+  const freshBlank = applyAnthropicBrandSanitizerForChannel(turn2, {
+    channel: 'managed_third_party',
+    config: blankCfg,
+    prefixCacheKey: 'tenant-1:anth-fresh-blank',
+    prefixCacheNow: 1_700_000_011_000,
+  })
+  assert.equal(freshBlank.report.prefix_cache.system_hit, false)
+  assert.doesNotMatch(freshBlank.body.system[0].text, /Claude|Qwen/)
+
+  // Rewind divergence at message index 2 + unconfirmed failure isolation
+  const rewound = {
+    ...turn2,
+    messages: [
+      turn2.messages[0],
+      turn2.messages[1],
+      { role: 'user', content: [{ type: 'text', text: 'Rewound turn 2.' }] },
+    ],
+  }
+  const coldRewind = applyAnthropicBrandSanitizerForChannel(rewound, {
+    channel: 'managed_third_party',
+    config: claudeCfg,
+  })
+  const resRewind = applyAnthropicBrandSanitizerForChannel(rewound, {
+    channel: 'managed_third_party',
+    config: claudeCfg,
+    prefixCacheKey: sessKey,
+    prefixCacheNow: 1_700_000_012_000,
+  })
+  assert.deepEqual(resRewind.body, coldRewind.body, 'Rewind cached vs cold byte parity')
+  assert.equal(resRewind.report.prefix_cache.turns_reused, 2)
+  assert.equal(resRewind.report.prefix_cache.turns_scanned, 1)
+  // Do NOT confirm resRewind -> retrying turn2 must still reuse all 5 confirmed turns!
+  const retryAfterUnconfirmed = applyAnthropicBrandSanitizerForChannel(turn2, {
+    channel: 'managed_third_party',
+    config: claudeCfg,
+    prefixCacheKey: sessKey,
+    prefixCacheNow: 1_700_000_013_000,
+  })
+  assert.equal(retryAfterUnconfirmed.report.prefix_cache.turns_reused, 5)
+
+  // Official CC passthrough & Anthropic direct: 100% exempt, never touch prefix cache
+  clearSanitizerPrefixCache()
+  for (const exemptChannel of ['official_cc_passthrough', 'anthropic_direct']) {
+    const ex = applyAnthropicBrandSanitizerForChannel(turn1, {
+      channel: exemptChannel,
+      config: claudeCfg,
+      prefixCacheKey: `exempt-${exemptChannel}`,
+    })
+    assert.equal(ex.body, turn1, `${exemptChannel} returns exact reference`)
+    assert.equal(ex.prefixCommit, undefined, `${exemptChannel} never emits prefixCommit`)
+    assert.equal(ex.report.exempt, true)
+  }
+  assert.equal(getSanitizerPrefixCacheStats().sessions, 0)
+  assert.equal(getSanitizerPrefixCacheStats().system_misses, 0)
+  clearSanitizerPrefixCache()
 })
