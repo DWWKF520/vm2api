@@ -35,6 +35,11 @@ FROM --platform=$BUILDPLATFORM node:22-bookworm-slim AS payload
 WORKDIR /src
 COPY deploy/payload.json deploy/payload.json
 COPY scripts/fetch-payload.mjs scripts/fetch-payload.mjs
+# Pre-staged assets in deploy/local/ (gitignored) replace the pinned releases
+# without a hash check, so a patched cli-node ships instead of being downloaded
+# and then overwritten by the stock artifact. Copying the directory is safe when
+# it holds nothing but .gitkeep: fetch-payload only reads asset-named files.
+COPY deploy/local/ deploy/local/
 # VM2API_PAYLOAD_BASE_URL lets an offline/pre-staged mirror stand in for the
 # GitHub release downloads; it is only a build-time knob and defaults to GitHub.
 ARG VM2API_PAYLOAD_BASE_URL=""

@@ -1,2 +1,4 @@
-deploy/local/*
-!deploy/local/.gitkeep
+# Everything staged here is a local build input, never a tracked artifact.
+*
+!.gitignore
+!.gitkeep
