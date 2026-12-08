@@ -5101,6 +5101,20 @@ export function createGeminiScheduler({
                 allowedEnvIds: effectiveAllowedEnvIds,
                 includeUnschedulable: Boolean(pinnedEnvId),
               })
+        if (process.env.VM2API_GEMINI_CATALOG_DEBUG === '1') {
+          console.warn(
+            '[dbg-catalog] rawCatalog',
+            JSON.stringify({
+              fromSnapshot: Boolean(!pinnedEnvId && catalogSnapshot && Array.isArray(catalogSnapshot.accounts) && !isManagedPool),
+              snapshotAccounts: Array.isArray(catalogSnapshot?.accounts) ? catalogSnapshot.accounts.length : null,
+              isManagedPool,
+              pinnedEnvId: pinnedEnvId || null,
+              ownerScope,
+              effectiveAllowedEnvIds: Array.isArray(effectiveAllowedEnvIds) ? effectiveAllowedEnvIds : null,
+              rawAccounts: (rawCatalog?.accounts || []).length,
+            }),
+          )
+        }
         const accountAllowedByScope = (account) => {
           if (!account?.id) return false
           if (!geminiEnvMatchesOwnerScope(envOwnerOf(account.id), ownerScope)) return false
