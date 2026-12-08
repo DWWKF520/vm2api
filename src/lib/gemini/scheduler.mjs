@@ -5589,6 +5589,17 @@ export function createGeminiScheduler({
             if (err.code === 'gemini_quota_exhausted') throw attachAttemptMeta(known(err))
             if (err.code === 'pool_exhausted') {
               if (process.env.VM2API_GEMINI_CATALOG_DEBUG === '1') console.warn('[dbg-catalog] 429 site-2')
+              if (process.env.VM2API_GEMINI_CATALOG_DEBUG === '1') {
+                console.warn('[dbg-catalog] rust explain', JSON.stringify(err.explain ?? null).slice(0, 1200))
+                console.warn(
+                  '[dbg-catalog] acquire request',
+                  JSON.stringify({
+                    accountId: typeof id !== 'undefined' ? id : null,
+                    nodeKey: typeof currentNodeKey !== 'undefined' ? currentNodeKey : null,
+                    model: typeof resolved !== 'undefined' ? resolved?.upstreamModel : null,
+                  }),
+                )
+              }
               const overloaded = fail(429, 'gemini_pool_overloaded', '号池负载过高，请稍后再试')
               overloaded.retryAfter = err.retryAfterSec || 5
               overloaded.explain = err.explain
