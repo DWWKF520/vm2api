@@ -5201,6 +5201,7 @@ export function createGeminiScheduler({
             throw err
           }
           if (!catalog.accounts.length) {
+            if (process.env.VM2API_GEMINI_CATALOG_DEBUG === '1') console.warn('[dbg-catalog] 429 site-1')
             const overloaded = fail(429, 'gemini_pool_overloaded', '号池负载过高，请稍后再试')
             overloaded.retryAfter = 5
             throw overloaded
@@ -5587,6 +5588,7 @@ export function createGeminiScheduler({
           if (err instanceof SchedulerApiError) {
             if (err.code === 'gemini_quota_exhausted') throw attachAttemptMeta(known(err))
             if (err.code === 'pool_exhausted') {
+              if (process.env.VM2API_GEMINI_CATALOG_DEBUG === '1') console.warn('[dbg-catalog] 429 site-2')
               const overloaded = fail(429, 'gemini_pool_overloaded', '号池负载过高，请稍后再试')
               overloaded.retryAfter = err.retryAfterSec || 5
               overloaded.explain = err.explain
@@ -5624,6 +5626,7 @@ export function createGeminiScheduler({
               throw attachAttemptMeta(known(reErr))
             }
             if (reErr instanceof SchedulerApiError && reErr.code === 'pool_exhausted') {
+              if (process.env.VM2API_GEMINI_CATALOG_DEBUG === '1') console.warn('[dbg-catalog] 429 site-3')
               const overloaded = fail(429, 'gemini_pool_overloaded', '号池负载过高，请稍后再试')
               overloaded.retryAfter = reErr.retryAfterSec || 5
               overloaded.explain = reErr.explain
@@ -7300,6 +7303,7 @@ export function createGeminiScheduler({
               }),
             )
           }
+          if (process.env.VM2API_GEMINI_CATALOG_DEBUG === '1') console.warn('[dbg-catalog] 429 site-4')
           const overloaded = fail(429, 'gemini_pool_overloaded', '号池负载过高，请稍后再试')
           overloaded.retryAfter = 5
           throw attachAttemptMeta(overloaded)
