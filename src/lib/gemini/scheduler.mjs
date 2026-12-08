@@ -7273,6 +7273,19 @@ export function createGeminiScheduler({
         }
 
         if (!lastError) {
+          if (process.env.VM2API_GEMINI_CATALOG_DEBUG === '1') {
+            console.warn(
+              '[dbg-catalog] no attempt ran',
+              JSON.stringify({
+                attempts,
+                matched: matchedAccounts.length,
+                capable: capableAccounts.length,
+                catalogAccounts: catalog.accounts.length,
+                model,
+                requiredCapabilities: [...requiredCapabilities],
+              }),
+            )
+          }
           const overloaded = fail(429, 'gemini_pool_overloaded', '号池负载过高，请稍后再试')
           overloaded.retryAfter = 5
           throw attachAttemptMeta(overloaded)
