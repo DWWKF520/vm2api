@@ -51,8 +51,11 @@ test('user keys only match their VMs', () => {
   assert.equal(vmMatchesOwnerScope({ owner_user_id: 'u1' }, scope), true)
   assert.equal(vmMatchesOwnerScope({ owner_user_id: 'u2' }, scope), false)
   assert.equal(vmMatchesOwnerScope({}, scope), false)
+  // PLATFORM_SCOPE carries no owner restriction: a super/admin caller and a master
+  // key reach every resource, owned or not. Tenant confinement is `{type:'none'}`
+  // plus an explicit owner_id, and list visibility still narrows per role.
   assert.equal(vmMatchesOwnerScope({}, PLATFORM_SCOPE), true)
-  assert.equal(vmMatchesOwnerScope({ owner_user_id: 'u1' }, PLATFORM_SCOPE), false)
+  assert.equal(vmMatchesOwnerScope({ owner_user_id: 'u1' }, PLATFORM_SCOPE), true)
 })
 
 test('panel list hides unowned VMs from user', () => {

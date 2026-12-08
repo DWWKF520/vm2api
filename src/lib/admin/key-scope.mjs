@@ -452,9 +452,12 @@ export function normalizeMultiTierKeyConfig(input = {}, { partial = false, curre
 }
 
 /**
- * Enforce strict two-way owner isolation at key creation / patch time:
+ * Enforce owner isolation at key creation / patch time:
  *  - A tenant/supplier key can ONLY bind VMs, official API endpoints, and Gemini envs it owns.
- *  - A platform/admin key can ONLY bind platform-owned resources (never tenant/supplier resources).
+ *  - A platform/admin key may bind any resource: super/admin is the highest privilege, so
+ *    restricting it to ownerless resources blocked an operator from binding an environment a
+ *    manager had created. Tenant keys stay owner-locked above, and the panel keeps per-role
+ *    list narrowing.
  */
 export function assertKeyResourceOwnership({
   vms = [],

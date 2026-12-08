@@ -117,9 +117,15 @@ export function endpointOwnerId(endpoint) {
 
 function ownerMatchesScope(owner, scope = PLATFORM_SCOPE) {
   const type = scope?.type || 'platform'
-  if (type === 'any') return true
+  // `any` and `platform` both mean "no owner restriction": a super/admin caller
+  // and a master key must reach every resource, including tenant/manager-owned
+  // ones. Restricting `platform` to ownerless resources made a super admin unable
+  // to bind an environment a manager had created, which is the opposite of what
+  // the role implies. Tenant isolation is expressed as `{type:'none'}` plus an
+  // explicit owner_id, and per-role visibility still narrows lists through
+  // `filterVmsForPanel` / owner-scoped panel routes.
+  if (type === 'any' || type === 'platform') return true
   const normalized = normalizeOwnerId(owner)
-  if (type === 'platform') return !normalized
   if (type === 'user') {
     const target = normalizeOwnerId(scope.userId)
     return !!target && normalized === target
