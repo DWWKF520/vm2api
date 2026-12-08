@@ -4764,6 +4764,10 @@ export function createGeminiScheduler({
       // HTTPS -- so those prerequisites must not disqualify the account, or
       // every OAuth environment on such a host is silently unschedulable.
       const payloadInstalled = view.payload_state === 'installed'
+      const dbg = process.env.VM2API_GEMINI_CATALOG_DEBUG === '1'
+      const dbgSkip = (id, why) => {
+        if (dbg) console.warn('[dbg-catalog] skip', id, why)
+      }
       for (const environment of view.environments) {
         if (
           environment?.auth_state !== 'authorized' ||
@@ -4775,14 +4779,33 @@ export function createGeminiScheduler({
           !ID.test(environment.proxy_id) ||
           environment.models_discovered !== true ||
           !Array.isArray(environment.models)
-        )
+        ) {
+          dbgSkip(environment?.id, {
+            auth_state: environment?.auth_state,
+            oauth_imported: environment?.oauth_imported,
+            payloadInstalled,
+            runtime_issue: view.oauth_runtime_issue || null,
+            id_ok: typeof environment?.id === 'string' && ID.test(environment.id),
+            proxy_ok: typeof environment?.proxy_id === 'string' && ID.test(environment.proxy_id),
+            models_discovered: environment?.models_discovered,
+            models_is_array: Array.isArray(environment?.models),
+          })
           continue
+        }
         const envOwner = envOwnerOf(environment.id)
-        if (!geminiEnvMatchesOwnerScope(envOwner, ownerScope)) continue
-        if (Array.isArray(allowedEnvIds) && !allowedEnvIds.includes(environment.id)) continue
-        const pref = slotPrefs?.resolved?.(environment.id) ?? null
-        if (!includeUnschedulable && pref && (pref.schedulable === false || hasDeterministicUnschedulable(pref)))
+        if (!geminiEnvMatchesOwnerScope(envOwner, ownerScope)) {
+          dbgSkip(environment.id, { ownerScope, envOwner })
           continue
+        }
+        if (Array.isArray(allowedEnvIds) && !allowedEnvIds.includes(environment.id)) {
+          dbgSkip(environment.id, { allowedEnvIds })
+          continue
+        }
+        const pref = slotPrefs?.resolved?.(environment.id) ?? null
+        if (!includeUnschedulable && pref && (pref.schedulable === false || hasDeterministicUnschedulable(pref))) {
+          dbgSkip(environment.id, { pref_schedulable: pref.schedulable, deterministically_unschedulable: hasDeterministicUnschedulable(pref) })
+          continue
+        }
         if (resolveProxy) {
           try {
             resolveProxy(environment.proxy_id, envOwner)
@@ -4912,6 +4935,20 @@ export function createGeminiScheduler({
           defaultEffort,
         })
         if (publicEntry) models.push(publicEntry)
+      }
+      if (process.env.VM2API_GEMINI_CATALOG_DEBUG === '1') {
+        console.warn(
+          '[dbg-catalog]',
+          JSON.stringify({
+            payload_state: view.payload_state,
+            oauth_runtime_issue: view.oauth_runtime_issue || null,
+            envTotal: view.environments.length,
+            ownerScope,
+            allowedEnvIds: Array.isArray(allowedEnvIds) ? allowedEnvIds : null,
+            accounts: accounts.length,
+            unlicensed: unlicensedAccounts.map((a) => ({ id: a.id, denial: a.denial })),
+          }),
+        )
       }
       return {
         models,
