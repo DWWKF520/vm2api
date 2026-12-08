@@ -997,11 +997,14 @@ function geminiEnvServesModelLocal(env, model, { allowUnprefixedGemini3p = false
 }
 
 function ownerIdForRustScope(ownerScope) {
-  if (!ownerScope || ownerScope.type === 'any') {
+  // `any` and `platform` both mean "no tenant restriction". A super/admin caller
+  // used to send PLATFORM_OWNER_SENTINEL with strict_tenant_only, which the Rust
+  // scheduler compared against the node's real owner and rejected as
+  // `tenant_mismatch` — so an operator could not use an environment a manager
+  // owned. This mirrors ownerMatchesScope() on the JS side. Tenant confinement is
+  // `{type:'none'}` (fail-closed below) and `{type:'user'}`.
+  if (!ownerScope || ownerScope.type === 'any' || ownerScope.type === 'platform') {
     return { owner_id: null, strict_tenant_only: false }
-  }
-  if (ownerScope.type === 'platform') {
-    return { owner_id: PLATFORM_OWNER_SENTINEL, strict_tenant_only: true }
   }
   if (ownerScope.type === 'user' && normalizeOwnerId(ownerScope.userId)) {
     return { owner_id: normalizeOwnerId(ownerScope.userId), strict_tenant_only: true }
