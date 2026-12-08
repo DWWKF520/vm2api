@@ -5159,6 +5159,19 @@ export function createGeminiScheduler({
         for (const account of catalog.accounts) {
           const resolved = resolveAccountCandidate(account)
           if (resolved) matchedAccounts.push({ account, resolved })
+          else if (process.env.VM2API_GEMINI_CATALOG_DEBUG === '1') {
+            console.warn(
+              '[dbg-catalog] candidate rejected',
+              JSON.stringify({
+                account: account.id,
+                model,
+                requestedEffort,
+                thinkingDisabled: effectiveThinkingDisabled,
+                catalogModels: (account.models || []).slice(0, 6),
+                catalogIndexKeys: Object.keys(account.catalogIndex || {}).slice(0, 6),
+              }),
+            )
+          }
         }
         if (!matchedAccounts.length) {
           const unlicensedMatch = (catalog.unlicensedAccounts || []).find((account) =>
